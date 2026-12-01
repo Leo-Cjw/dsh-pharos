@@ -1212,6 +1212,14 @@ if (!stats) {
   assert(frames.agentTypeOf({ header: { delegationDepth: 1 } }) === 'subagent', 'agentTypeOf 认 delegationDepth=1');
   assert(frames.agentTypeOf({ header: { parentSession: 'P' } }) === 'subagent', 'agentTypeOf 认 parentSession');
   assert(frames.agentTypeOf({ header: {} }) === 'root', '无子代理标记 → root');
+  // issue #42：/side 会话带 parentSession 但显式 origin='side'，不得误判为 subagent
+  assert(frames.agentTypeOf({ origin: 'side', parentSession: 's-1' }) === 'root', '#42 { origin: side, parentSession } → root');
+  assert(frames.agentTypeOf({ header: { origin: 'side', parentSession: 's-1' } }) === 'root', '#42 header { origin: side, parentSession } → root');
+  assert(frames.agentTypeOf({ origin: 'subagent', parentSession: 's-1' }) === 'subagent', '#42 { origin: subagent, parentSession } → subagent');
+  assert(frames.agentTypeOf({ delegationDepth: 1, origin: 'side' }) === 'subagent', '#42 { delegationDepth: 1, origin: side } → subagent');
+  assert(frames.agentTypeOf({ parentSession: 's-1' }) === 'subagent', '#42 legacy { parentSession } → subagent');
+  assert(frames.agentTypeOf({ origin: '', parentSession: 's-1' }) === 'subagent', '#42 空 origin 回退 parentSession → subagent');
+  assert(frames.agentTypeOf({ parentSession: '' }) === 'root', '#42 空 parentSession → root');
 }
 
 // ---- 16d. M2.5 白盒：agent-start 帧捎带 childId（浏览器半据此过滤本地 done）----
@@ -1314,7 +1322,8 @@ if (!stats) {
     '无统计时不留空引用行「> 」');
   assert(!bareOut.split('\n').some((l) => /^\s*>\s*$/.test(l)),
     '逐行检查：没有任何行只剩「> 」');
-  assert(bareOut.includes('> 1970-') && bareOut.includes('{time}') === false,
+  const bareYear = `${new Date(bare.ts).getFullYear()}-`;
+  assert(bareOut.includes(`> ${bareYear}`) && bareOut.includes('{time}') === false,
     '{summary} 空时引用块仍保留 {time} 那行（有内容的引用不被误删）');
 
   // 裁剪规则只看「模板有没有排对应信息」，与 token 新旧无关：
@@ -1412,7 +1421,8 @@ if (!stats) {
   assert(d2.includes('\n---\n'), '无统计：分隔线仍在');
   assert(d2.includes('\n\n'), '无统计：分段空行保留（不整行 trim）');
   assert(!/\n{3,}/.test(d2), '无统计：连续空行被折叠成单个（载荷规范化）');
-  assert(d2.includes('🕐 1970-'), '无统计：{time} 那行保留（有内容的行不被误删）');
+  const bareYear = `${new Date(bare.ts).getFullYear()}-`;
+  assert(d2.includes(`🕐 ${bareYear}`), '无统计：{time} 那行保留（有内容的行不被误删）');
 
   // 自定义起手式：变量比两个预设都多，且与详细**结构不同**
   const s1 = webhook.renderTemplate(CUSTOM_SEED, done);
@@ -1423,7 +1433,7 @@ if (!stats) {
 
   // 简洁预设无统计：{summary} 整段消失且不留连续空行
   const c2 = webhook.renderTemplate(CONCISE, bare);
-  assert(c2.includes('1970-'), '简洁预设无统计：{time} 段保留');
+  assert(c2.includes(bareYear), '简洁预设无统计：{time} 段保留');
   assert(!/\n{3,}/.test(c2), '简洁预设无统计：无连续空行残留');
 
   // ---- 旧预设原文的识别与自动升级（跑**真实实现**，不抄副本）----
@@ -1490,13 +1500,17 @@ if (!stats) {
   const f = { ts, sessionTitle: '你好', note: 'n', durationMs: 112000 };
   const local = webhook.renderTemplate('{time}', f);
   const iso = webhook.renderTemplate('{isoTime}', f);
+  const d = new Date(ts);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const expectedDate = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const expectedLocal = `${expectedDate} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
   assert(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(local), `{time} 为「YYYY-MM-DD HH:mm:ss」本地格式（实得 ${local}）`);
-  assert(local.endsWith('21:01:33'), `{time} 反映本地时间 21:01（实得 ${local}）`);
+  assert(local === expectedLocal, `{time} 反映本地时间 ${expectedLocal}（实得 ${local}）`);
   assert(iso === '2026-10-07T13:01:33.217Z', `{isoTime} 保留 UTC（实得 ${iso}）`);
-  assert(local.slice(0, 10) === '2026-10-07', '{time} 的日期部分为本地日期');
+  assert(local.slice(0, 10) === expectedDate, '{time} 的日期部分为本地日期');
   assert(!local.includes('T') && !local.includes('Z'), '{time} 不含 ISO 的 T/Z 标记（那会让读者以为是 UTC）');
   const both = webhook.renderTemplate('{time} | {isoTime}', f);
-  assert(both.startsWith('2026-10-07 21:01:33'), `{time} 与 {isoTime} 可并存（实得 ${both}）`);
+  assert(both === `${expectedLocal} | 2026-10-07T13:01:33.217Z`, `{time} 与 {isoTime} 可并存（实得 ${both}）`);
   assert(webhook.renderTemplate('{time}', {}).length === 19, '{time} 缺 ts 时也输出完整本地时间戳');
 }
 
@@ -1762,6 +1776,178 @@ if (!stats) {
   assert((await cleanup({headers:{'content-type':'text/plain','x-pharos-desktop':'1'}})).state.status===400,'历史清理拒绝简单请求内容类型');
   assert((await cleanup({body:{tags:['dsh-pharos:ordinary']}})).state.status===400 && calls.length===1,'普通通知 ID 不进入清理程序');
   fail=true;assert((await cleanup()).state.status===500,'历史清理程序异常回传失败');dispose();
+}
+
+// ---- 25. issue #41：webServer.register auth 规则 + 桌面路由 HTTPS Origin ----
+{
+  const { ctx, disposer } = setup();
+  const route = ctx.routes.find((r) => r.path === '/pharos/api');
+  assert(typeof route?.auth === 'function', '#41 webServer.register 携带 auth 函数');
+  assert(route?.auth === routes.pharosRouteAuth, '#41 auth 指向导出的 pharosRouteAuth');
+
+  const auth = routes.pharosRouteAuth;
+  for (const anonUrl of [
+    '/pharos/api/trigger',
+    '/pharos/api/trigger?from=cli&v=1',
+    new URL('http://127.0.0.1:5147/pharos/api/trigger?x=1'),
+    '/pharos/api/native-activation',
+    '/pharos/api/native-activation?phase=prepare',
+    new URL('https://[::1]:5147/pharos/api/native-activation'),
+  ]) {
+    assert(auth({ url: anonUrl }) === 'anonymous', `#41 pharosRouteAuth(${String(anonUrl)}) → anonymous`);
+  }
+  for (const reqUrl of [
+    '/pharos/api/stream',
+    '/pharos/api/config',
+    '/pharos/api/webhooks',
+    '/pharos/api/native-notifications',
+    '/pharos/api/desktop-focus',
+    '/pharos/api/workflow-history',
+    '/pharos/api/trigger/extra',
+    '/pharos/api/native-activation/',
+    '/pharos/api/unknown',
+    'http://[::1',
+    '',
+    null,
+    undefined,
+  ]) {
+    assert(auth({ url: reqUrl }) === 'required', `#41 pharosRouteAuth(${String(reqUrl)}) → required`);
+  }
+  assert(auth(null) === 'required' && auth({}) === 'required', '#41 缺失 request/url 默认 required（fail closed）');
+  disposer();
+
+  // HTTPS Origin（DSH v0.2.1+ --tls-cert）放行所有 4 个桌面端点，跨站仍 403
+  const dCtx = makeStubCtx();
+  const ticket = 'a'.repeat(48);
+  const tag = 'pharos-wf-tls-run-0';
+  const dDispose = routes.registerRoutes({
+    webServer: dCtx.webServer,
+    store: { getConfig: () => ({ enabled: true, autoFocus: true, toast: true }) },
+    bus: { subscribe: () => () => {} },
+    origin: '127.0.0.1:5147',
+    restoreDesktop: async () => true,
+    removeWorkflowHistory: async () => true,
+    nativeBrokerFactory: () => ({
+      supported: true,
+      peek: () => ({ autoFocus: true }),
+      activate: () => ({ clientId: 'c1', key: 'k1', sessionId: 's1', autoFocus: true }),
+      show: async () => ({ requested: true }),
+      release: async () => {},
+      dispose: () => {},
+      debug: () => ({ supported: true }),
+    }),
+  });
+  const httpsHeaders = { 'content-type': 'application/json', 'x-pharos-desktop': '1', host: '127.0.0.1:5147', origin: 'https://127.0.0.1:5147' };
+  const cFocus = callApi(dCtx, '/pharos/api/desktop-focus', { method: 'POST', headers: httpsHeaders, body: {} });
+  assert((await cFocus.done).state.status === 200, '#41 desktop-focus 放行同源 https:// Origin');
+  const cAct = callApi(dCtx, '/pharos/api/native-activation', { method: 'POST', headers: httpsHeaders, body: { ticket, phase: 'prepare' } });
+  assert((await cAct.done).state.status === 200, '#41 native-activation 放行同源 https:// Origin');
+  const cNotif = callApi(dCtx, '/pharos/api/native-notifications', { method: 'GET', headers: httpsHeaders });
+  assert((await cNotif.done).state.status === 200, '#41 native-notifications 放行同源 https:// Origin');
+  const cHist = callApi(dCtx, '/pharos/api/workflow-history', { method: 'POST', headers: httpsHeaders, body: { tags: [tag] } });
+  assert((await cHist.done).state.status === 200, '#41 workflow-history 放行同源 https:// Origin');
+  const cEvil = callApi(dCtx, '/pharos/api/desktop-focus', {
+    method: 'POST',
+    headers: { ...httpsHeaders, origin: 'https://evil.example' },
+    body: {},
+  });
+  assert((await cEvil.done).state.status === 403, '#41 桌面端点仍拒绝跨站 https:// Origin');
+  dDispose();
+}
+
+// ---- 26. issue #19：IPv6 hostPortOf、webServer origin 括号化与无效端口告警 ----
+{
+  const cases = [
+    ['[::1]:3080', { hostname: '::1', port: '3080' }],
+    ['::1:3080', { hostname: '::1', port: '3080' }],
+    [':::3080', { hostname: '::', port: '3080' }],
+    ['[::1]', { hostname: '::1', port: null }],
+    ['[::1]:', { hostname: '::1', port: null }],
+    ['::1', { hostname: '::1', port: null }],
+    ['127.0.0.1:3080', { hostname: '127.0.0.1', port: '3080' }],
+    ['localhost:', { hostname: 'localhost', port: null }],
+    ['', null],
+    ['LOCALHOST:3080', { hostname: 'localhost', port: '3080' }],
+    ['[::1]:abc', null],
+    ['[::1]:99999', null],
+    ['[::1]:0', null],
+    ['127.0.0.1:abc', null],
+    ['127.0.0.1:0', null],
+    ['127.0.0.1:65536', null],
+    ['[::1', null],
+  ];
+  for (const [input, want] of cases) {
+    const got = routes.hostPortOf(input);
+    const ok = want === null
+      ? got === null
+      : (got !== null && got.hostname === want.hostname && got.port === want.port);
+    assert(ok, `#19 hostPortOf(${JSON.stringify(input)}) → ${JSON.stringify(want)}（实得 ${JSON.stringify(got)}）`);
+  }
+
+  // registerRoutes：合法 IPv6 origin 提取正确 activationPort 且无告警；无效端口记录清晰告警
+  const checkOriginPort = (originValue) => {
+    const logs = [];
+    let capturedPort = 'unset';
+    const rCtx = makeStubCtx();
+    const d = routes.registerRoutes({
+      webServer: rCtx.webServer,
+      store: { getConfig: () => ({ enabled: true }) },
+      bus: { subscribe: () => () => {} },
+      origin: originValue,
+      log: (msg) => logs.push(msg),
+      nativeBrokerFactory: ({ activationPort }) => {
+        capturedPort = activationPort;
+        return { supported: false, dispose: () => {} };
+      },
+    });
+    d();
+    return { logs, capturedPort };
+  };
+  const okBracketed = checkOriginPort('[::1]:3080');
+  assert(okBracketed.capturedPort === 3080 && okBracketed.logs.length === 0, '#19 origin=[::1]:3080 → activationPort=3080 且无告警');
+  const okBare = checkOriginPort('::1:3080');
+  assert(okBare.capturedPort === 3080 && okBare.logs.length === 0, '#19 origin=::1:3080 → activationPort=3080 且无告警');
+  const noOrigin = checkOriginPort(undefined);
+  assert(noOrigin.capturedPort === undefined && noOrigin.logs.length === 0, '#19 未传 origin 时不打印无效端口告警');
+  const badNoPort = checkOriginPort('[::1]');
+  assert(badNoPort.capturedPort === undefined && badNoPort.logs.some((m) => m.includes('invalid origin port')),
+    `#19 origin 无端口时记录告警（实得 ${JSON.stringify(badNoPort.logs)}）`);
+  const badPort = checkOriginPort('[::1]:99999');
+  assert(badPort.capturedPort === undefined && badPort.logs.some((m) => m.includes('invalid origin port')),
+    `#19 origin 端口越界时记录告警（实得 ${JSON.stringify(badPort.logs)}）`);
+
+  // 端到端：apply() 面对裸 IPv6 webServer.host='::1' 正确括号化 origin，loopback 请求 200
+  const ipv6Ctx = makeStubCtx({ webServerExtra: { host: '::1', port: 3080 } });
+  ipv6Ctx.provide('profileContext', { name: profileName });
+  const ipv6Disposer = apply(ipv6Ctx);
+  materializeWebServer(ipv6Ctx);
+  const cIpv6 = callApi(ipv6Ctx, '/pharos/api/config', {
+    remoteAddress: '::1',
+    headers: { host: '[::1]:3080' },
+  });
+  assert((await cIpv6.done).state.status === 200, '#19 webServer.host=::1 括号化 origin 后 IPv6 请求 200（不再 403）');
+  const cIpv6WrongPort = callApi(ipv6Ctx, '/pharos/api/config', {
+    remoteAddress: '::1',
+    headers: { host: '[::1]:9999' },
+  });
+  assert((await cIpv6WrongPort.done).state.status === 403, '#19 IPv6 端口不匹配仍被 loopback 围栏拒绝（403）');
+  ipv6Disposer();
+}
+
+// ---- 27. issue #42 黑盒：/side 会话不误判为 subagent、不触发 agents 登记 ----
+{
+  const { ctx, disposer } = setup();
+  const { res, done } = openStream(ctx);
+  await done;
+  const sideSession = { id: 'SIDE-1', header: { origin: 'side', parentSession: 'ROOT-1' } };
+  fireSessionEvent(ctx, { type: 'turn/start', session: sideSession });
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: sideSession });
+  await wait(60);
+  const allFrames = sseFrames(res);
+  const doneFrame = allFrames.find((f) => f.kind === 'done' && f.sessionId === 'SIDE-1');
+  assert(doneFrame && doneFrame.agentType === 'root', '#42 黑盒：/side 会话 done 帧 agentType=root');
+  assert(!allFrames.some((f) => f.kind === 'agents'), '#42 黑盒：/side 会话不产出 agents 登记帧');
+  disposer();
 }
 
 console.log(failed === 0

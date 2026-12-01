@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Sync settings-view into client bundle
+        run: node tools/sync-settings-view.mjs
+
+      - name: Verify client bundle is in sync
+        run: git diff --ignore-cr-at-eol --exit-code lib/client.js
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Verify host tests under TZ=UTC
+        if: runner.os != 'Windows'
+        env:
+          TZ: UTC
+        run: node test/host.test.mjs
