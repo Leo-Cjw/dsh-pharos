@@ -189,5 +189,7 @@ if(process.platform==='win32'){
  const combined="$activationHash='"+createHash('sha256').update(source).digest('hex')+"';\n"+script;
  const result=spawnSync(process.env.SystemRoot+'\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(combined,'utf16le').toString('base64')],{input:JSON.stringify({source})+'\n',encoding:'utf8',windowsHide:true,timeout:15000});
  assert.equal(result.status,0,result.error?.message??result.stderr); // compile/load/EOF; does not show or register a notification
+}else{
+ console.log('windows-notifications: skipped win32-only native C#/PowerShell checks on '+process.platform);
 }
 console.log('windows-notifications: broker activation after timeout, capacity, failure, lifecycle, routes and native helper checks passed');

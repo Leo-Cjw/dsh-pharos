@@ -151,6 +151,7 @@ function reload(overrides = {}) {
   };
   const doc = {
     get title() { return bag.title; }, set title(v) { bag.title = v; },
+    get baseURI() { return bag.baseURI ?? overrides.baseURI ?? ''; },
     documentElement: { lang: overrides.lang ?? 'zh-CN' },
     hasFocus: () => bag.pageFocus,
     get visibilityState() { return bag.visibilityState ?? 'visible'; },
@@ -2236,6 +2237,298 @@ if (!m1Ready) {
     m1a(st && st.tokens === 300, 'SSE 帧带 tokens → stats().tokens 更新');
     m1a(st && Math.abs(st.cacheHitRate - 0.5) < 1e-9, 'SSE 帧带 cacheHitRate → stats().cacheHitRate 更新');
     m1a(statEvent && statEvent.tokens === 300, 'SSE 帧带统计 → 派发 pharos:stats CustomEvent');
+  }
+
+  // ---- Issue #39: DSH v0.2.3 独立 uiSession.sessionStatus 服务绑定 ----
+  {
+    // ① 顶层 inject 不得包含 'uiSession.sessionStatus'（避免老宿主 v0.2.0~v0.2.2 挂起）
+    m1a(!bundle.inject.includes('uiSession.sessionStatus'),
+      'Issue #39: 顶层 module.exports.inject 不声明 uiSession.sessionStatus（兼容老宿主）');
+
+    // ② DSH v0.2.3 延迟激活：直读 uiSession.sessionStatus 抛 Cordis guard 错，
+    //    经 ctx.inject(["uiSession.sessionStatus"], cb) 异步就绪后接管，且 dispose 清理干净
+    localStorage.removeItem('dshPharos.config');
+    const r = m1Reload({ bag: { pageFocus: false } });
+    global.EventSource.instances.length = 0;
+    const rows = { V23: { id: 'V23', displayTitle: 'v0.2.3 会话' } };
+    const sessions = { list: { getSnapshot: () => ({ byId: rows, ids: ['V23'], phase: 'ready' }) } };
+    const status = new Map();
+    const subs = new Set();
+    const statusStore = {
+      getSnapshot: () => status,
+      subscribe: (fn) => { subs.add(fn); return () => subs.delete(fn); },
+    };
+    const uiSession = {
+      current: { value: { key: 'A' } },
+      get sessionStatus() {
+        throw new Error('cannot get property "uiSession.sessionStatus" without inject');
+      },
+    };
+    let injectCb = null;
+    let injectDisposed = false;
+    const effectDisposers = [];
+    const subEffectDisposers = [];
+    const ctxObj = {
+      get: (s) => (s === 'sessions' ? sessions : (s === 'uiSession' ? uiSession : undefined)),
+      sessions,
+      uiSession,
+      inject: (deps, cb) => {
+        if (Array.isArray(deps) && deps.includes('uiSession.sessionStatus')) injectCb = cb;
+        return { dispose: () => { injectDisposed = true; for (const d of subEffectDisposers.splice(0)) d(); } };
+      },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') effectDisposers.push(d); },
+    };
+    r.bundle.apply(ctxObj);
+    m1a(typeof injectCb === 'function', 'Issue #39: 通过 ctx.inject(["uiSession.sessionStatus"], cb) 注册子作用域');
+    m1a(subs.size === 0, 'Issue #39: 服务尚未激活时不报错、等待接管');
+    await m1Wait(30);
+    injectCb({
+      get: (s) => (s === 'uiSession.sessionStatus' ? statusStore : (s === 'uiSession' ? uiSession : undefined)),
+      uiSession: { current: uiSession.current, sessionStatus: statusStore },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') subEffectDisposers.push(d); },
+    });
+    m1a(subs.size === 1, 'Issue #39: 子作用域激活后成功订阅一次 statusStore');
+    const tickStatus = () => { for (const fn of [...subs]) fn(); };
+    status.set('V23', { running: true, pendingInteraction: { kind: 'approval', key: 'k-v23', toolName: 'bash' }, completionUnread: false, completionFailed: false });
+    tickStatus();
+    m1a(r.bag.notifications.some((n) => n.title === '需要你操作' && n.body.includes('v0.2.3 会话')),
+      'Issue #39: v0.2.3 statusStore 触发 needs-you 提醒');
+    status.set('V23', { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false });
+    tickStatus();
+    m1a(r.bag.notifications.some((n) => n.title === '任务已完成' && n.body.includes('v0.2.3 会话')),
+      'Issue #39: v0.2.3 statusStore 触发 done 提醒');
+    for (const d of effectDisposers.splice(0).reverse()) d();
+    m1a(subs.size === 0 && injectDisposed, 'Issue #39: 卸载时取消订阅并释放子作用域');
+
+    // ③ 幂等防双绑：ctx.get('uiSession.sessionStatus', false) 与 ctx.inject 同时返回同一 store 时只订阅一次
+    localStorage.removeItem('dshPharos.config');
+    const r2 = m1Reload({ bag: { pageFocus: false } });
+    global.EventSource.instances.length = 0;
+    const status2 = new Map();
+    const subs2 = new Set();
+    const store2 = {
+      getSnapshot: () => status2,
+      subscribe: (fn) => { subs2.add(fn); return () => subs2.delete(fn); },
+    };
+    const disposers2 = [];
+    r2.bundle.apply({
+      get: (s, strict = true) => {
+        if (s === 'sessions') return sessions;
+        if (s === 'uiSession') return uiSession;
+        if (s === 'uiSession.sessionStatus' && !strict) return store2;
+        return undefined;
+      },
+      sessions,
+      uiSession,
+      inject: (deps, cb) => {
+        if (Array.isArray(deps) && deps.includes('uiSession.sessionStatus')) {
+          cb({ get: (s) => (s === 'uiSession.sessionStatus' ? store2 : (s === 'uiSession' ? uiSession : undefined)) });
+        }
+        return () => {};
+      },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers2.push(d); },
+    });
+    m1a(subs2.size === 1, 'Issue #39: ctx.inject 与 ctx.get("uiSession.sessionStatus", false) 幂等防双绑（仅 1 次订阅）');
+    for (const d of disposers2.splice(0).reverse()) d();
+    m1a(subs2.size === 0, 'Issue #39: 幂等路径卸载后无残留订阅');
+
+    // ④ pendingInteractions 兜底：无 ui-session-status 时先接管待办提醒，后到时平滑切换且不重复弹
+    localStorage.removeItem('dshPharos.config');
+    const r3 = m1Reload({ bag: { pageFocus: false } });
+    global.EventSource.instances.length = 0;
+    const pendingMap = new Map();
+    const pendingSubs = new Set();
+    const status3 = new Map();
+    const statusSubs3 = new Set();
+    const uiSessionPendingOnly = {
+      current: { value: { key: 'A' } },
+      sessionStatus: undefined,
+      pendingInteractions: {
+        getSnapshot: () => pendingMap,
+        subscribe: (fn) => { pendingSubs.add(fn); return () => pendingSubs.delete(fn); },
+      },
+    };
+    let injectCb3 = null;
+    const disposers3 = [];
+    r3.bundle.apply({
+      get: (s) => (s === 'sessions' ? sessions : (s === 'uiSession' ? uiSessionPendingOnly : undefined)),
+      sessions,
+      uiSession: uiSessionPendingOnly,
+      inject: (deps, cb) => { if (Array.isArray(deps) && deps.includes('uiSession.sessionStatus')) injectCb3 = cb; },
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers3.push(d); },
+    });
+    m1a(pendingSubs.size === 1, 'Issue #39: 缺 ui-session-status 时降级订阅 uiSession.pendingInteractions');
+    const pendingItem = { kind: 'question', key: 'k-pend-only', questions: ['请确认？'] };
+    pendingMap.set('V23', pendingItem);
+    for (const fn of [...pendingSubs]) fn();
+    m1a(r3.bag.notifications.filter((n) => n.title === '需要你操作').length === 1,
+      'Issue #39: pendingInteractions 兜底正常触发 needs-you');
+    // 完整 statusStore 随后到达（含相同 pendingInteraction 及历史 completionUnread）
+    status3.set('V23', { running: false, pendingInteraction: pendingItem, completionUnread: true, completionFailed: false });
+    const fullStore3 = {
+      getSnapshot: () => status3,
+      subscribe: (fn) => { statusSubs3.add(fn); return () => statusSubs3.delete(fn); },
+    };
+    injectCb3({ get: (s) => (s === 'uiSession.sessionStatus' ? fullStore3 : (s === 'uiSession' ? uiSessionPendingOnly : undefined)) });
+    m1a(pendingSubs.size === 0 && statusSubs3.size === 1,
+      'Issue #39: 完整 statusStore 到达后退订 pendingInteractions 并平滑接管');
+    m1a(r3.bag.notifications.length === 1,
+      'Issue #39: 切换完整 statusStore 不重复弹已有待办、不误报历史未读');
+    for (const d of disposers3.splice(0).reverse()) d();
+    m1a(statusSubs3.size === 0, 'Issue #39: 切换后卸载清理无残留');
+  }
+
+  // ---- Issue #40: completionUnread 语义变化（completionFailed 与空闲手动标未读） ----
+  {
+    localStorage.removeItem('dshPharos.config');
+    const r = m1Reload({ bag: { pageFocus: false } });
+    global.EventSource.instances.length = 0;
+    const ui = m1Apply(r, {
+      extraRows: {
+        F1: { id: 'F1', displayTitle: '失败会话1' },
+        F2: { id: 'F2', displayTitle: '失败会话2' },
+        M1: { id: 'M1', displayTitle: '手动未读会话' },
+        L1: { id: 'L1', displayTitle: '老宿主会话' },
+      },
+    });
+    const setUi = (id, st) => { ui.status.set(id, st); ui.tick(); };
+    const doneCount = () => r.bag.notifications.filter((n) => n.title === '任务已完成').length;
+
+    // ① 失败轮次（completionUnread: true, completionFailed: true）不得触发 done
+    setUi('F1', { running: true, pendingInteraction: undefined, completionUnread: false, completionFailed: false });
+    setUi('F1', { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: true });
+    m1a(doneCount() === 0, 'Issue #40: completionFailed=true 且 completionUnread=true 不触发「任务已完成」');
+
+    // ② 当前会话失败（running true→false, completionUnread: false, completionFailed: true）也不触发 done
+    setUi('F2', { running: true, pendingInteraction: undefined, completionUnread: false, completionFailed: false });
+    setUi('F2', { running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: true });
+    m1a(doneCount() === 0, 'Issue #40: running→false 且 completionFailed=true 不触发「任务已完成」');
+
+    // ③ 对已空闲会话手动「标记为未读」（v0.2.3 形态：prevRun===false, running===false）不得触发 done
+    setUi('M1', { running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false });
+    setUi('M1', { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false });
+    m1a(doneCount() === 0, 'Issue #40: 空闲会话手动标记未读（v0.2.3 形态）不触发「任务已完成」');
+
+    // ④ 清除未读后真正运行一轮并正常完成 → 正常触发一次 done
+    setUi('M1', { running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false });
+    setUi('M1', { running: true, pendingInteraction: undefined, completionUnread: false, completionFailed: false });
+    setUi('M1', { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false });
+    m1a(doneCount() === 1, 'Issue #40: 正常 running true→false + completionUnread=true（未失败）触发一次「任务已完成」');
+
+    // ⑤ 兼容老宿主（无 completionFailed 字段）：空闲会话快速后台完成翻 completionUnread 仍正常提醒
+    setUi('L1', { running: false, pendingInteraction: undefined, completionUnread: false });
+    setUi('L1', { running: false, pendingInteraction: undefined, completionUnread: true });
+    m1a(doneCount() === 2, 'Issue #40: 老宿主 3 字段形态（无 completionFailed）保持原有 completionUnread 兼容');
+    ui.teardown();
+  }
+
+  // ---- Issue #43: --public-url 反向代理路径前缀支持 ----
+  {
+    const viewSource = fs.readFileSync(new URL('../lib/settings-view.js', import.meta.url), 'utf8');
+    const evalSettingsApiUrl = (baseURI) => {
+      const ctx = vm.createContext({
+        window: {},
+        document: { baseURI },
+        URL,
+        Object, Array, String, Number, Boolean, RegExp, Error, Math, Date, JSON, Promise,
+        setTimeout, clearTimeout,
+      });
+      ctx.window.document = ctx.document;
+      ctx.window.URL = URL;
+      vm.runInContext(
+        viewSource.replace('// [settings-view:tail]', 'globalScope.__pharosApiUrl = pharosApiUrl;\n// [settings-view:tail]'),
+        ctx,
+      );
+      return ctx.window.__pharosApiUrl;
+    };
+
+    // ① 反向代理子路径 https://app.example/ui/ → 所有客户端与设置页 API 均带 /ui 前缀
+    localStorage.removeItem('dshPharos.config');
+    const seenUrls = [];
+    const r = m1Reload({
+      baseURI: 'https://app.example/ui/',
+      notificationStyle: 'web',
+      bag: { pageFocus: false, nativeTagLimit: 64 },
+      userAgent: 'Windows NT Electron/44.0.0',
+      fetch: async (url, opts) => {
+        seenUrls.push({ method: opts?.method ?? 'GET', url });
+        if (url === '/ui/pharos/api/config') return { ok: true, json: async () => ({ desktopNativeNotifications: true }) };
+        if (url === '/ui/pharos/api/native-notifications') return { ok: true, json: async () => ({ requested: true, id: 'p-1' }) };
+        if (url === '/ui/pharos/api/desktop-focus') return { ok: true, status: 200 };
+        if (url === '/ui/pharos/api/workflow-history') return { ok: true, json: async () => ({ removed: true }) };
+        return { ok: false, status: 404 };
+      },
+    });
+    global.EventSource.instances.length = 0;
+    const app = m1Apply(r);
+    await m1Wait(30);
+    const es = r.ES.instances.at(-1);
+    m1a(es?.url === '/ui/pharos/api/stream', `Issue #43: --public-url 子路径下 EventSource 指向 /ui/pharos/api/stream（实得 ${es?.url}）`);
+    m1a(seenUrls.some((x) => x.method === 'GET' && x.url === '/ui/pharos/api/config'),
+      'Issue #43: fetchServerConfig 请求 /ui/pharos/api/config');
+    // 触发原生通知 + 激活聚焦 + 卸载 DELETE
+    es.dispatch(m1Frame('remote', 'B', 'prefix test'), 'pharos');
+    await m1Wait(30);
+    m1a(seenUrls.some((x) => x.method === 'POST' && x.url === '/ui/pharos/api/native-notifications'),
+      'Issue #43: native-notifications POST 带 /ui 前缀');
+    const nativeEntry = r.context.window.__dshPharos.debug().nativeNotifications.at(-1);
+    // 切到非原生通知触发 desktop-focus 与 workflow-history
+    const rWf = m1Reload({
+      baseURI: 'https://app.example/ui/',
+      notificationStyle: 'web',
+      bag: { pageFocus: false, nativeTagLimit: 64 },
+      userAgent: 'Windows NT Electron/44.0.0',
+      fetch: async (url, opts) => {
+        seenUrls.push({ method: opts?.method ?? 'GET', url });
+        if (url === '/ui/pharos/api/desktop-focus') return { ok: true, status: 200 };
+        if (url === '/ui/pharos/api/workflow-history') return { ok: true, json: async () => ({ removed: true }) };
+        return { ok: false, status: 404 };
+      },
+    });
+    const appWf = m1Apply(rWf);
+    const esWf = rWf.ES.instances.at(-1);
+    for (let i = 0; i < 4; i++) {
+      esWf.dispatch(m1Frame('workflow', 'B', 'step ' + i, { dedupeKey: 'wf-pref-' + i }), 'pharos');
+      await m1Wait(10);
+    }
+    rWf.bag.notifications.at(-1)?.fire('click');
+    await m1Wait(160);
+    m1a(seenUrls.some((x) => x.method === 'POST' && x.url === '/ui/pharos/api/desktop-focus'),
+      'Issue #43: desktop-focus POST 带 /ui 前缀');
+    m1a(seenUrls.some((x) => x.method === 'POST' && x.url === '/ui/pharos/api/workflow-history'),
+      'Issue #43: workflow-history POST 带 /ui 前缀');
+    app.teardown();
+    appWf.teardown();
+    await m1Wait(20);
+    m1a(seenUrls.some((x) => x.method === 'DELETE' && x.url === '/ui/pharos/api/native-notifications'),
+      'Issue #43: native-notifications DELETE 带 /ui 前缀');
+    void nativeEntry;
+
+    const settingsPrefixed = evalSettingsApiUrl('https://app.example/ui/');
+    m1a(settingsPrefixed('config') === '/ui/pharos/api/config'
+      && settingsPrefixed('webhooks') === '/ui/pharos/api/webhooks'
+      && settingsPrefixed('trigger') === '/ui/pharos/api/trigger',
+      'Issue #43: settings-view.js 在 /ui/ 下解析 config/webhooks/trigger 均带 /ui 前缀');
+
+    // ② 根路径 http://127.0.0.1:3080/ 与桌面协议 dsh-app://app/ 保持 /pharos/api/...
+    for (const baseURI of ['http://127.0.0.1:3080/', 'dsh-app://app/']) {
+      const seenRoot = [];
+      const rRoot = m1Reload({
+        baseURI,
+        fetch: async (url) => { seenRoot.push(url); return { ok: false, status: 404 }; },
+      });
+      global.EventSource.instances.length = 0;
+      const appRoot = m1Apply(rRoot);
+      const esRoot = rRoot.ES.instances.at(-1);
+      m1a(esRoot?.url === '/pharos/api/stream', `Issue #43: baseURI=${baseURI} 时 EventSource 保持 /pharos/api/stream`);
+      m1a(seenRoot.includes('/pharos/api/config'), `Issue #43: baseURI=${baseURI} 时 config 保持 /pharos/api/config`);
+      const settingsRoot = evalSettingsApiUrl(baseURI);
+      m1a(settingsRoot('config') === '/pharos/api/config'
+        && settingsRoot('webhooks') === '/pharos/api/webhooks'
+        && settingsRoot('trigger') === '/pharos/api/trigger',
+        `Issue #43: baseURI=${baseURI} 时 settings-view.js 保持 /pharos/api/...`);
+      appRoot.teardown();
+    }
   }
 }
 
