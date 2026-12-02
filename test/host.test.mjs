@@ -300,7 +300,7 @@ if (frames && typeof frames.mapTurnEndReason === 'function') {
   fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'S1', header: {} } });
   fireSessionEvent(ctx, { type: 'assistant/message', session: { id: 'S1' }, usage: { inputTokens: 10, outputTokens: 20, cacheReadTokens: 2, cacheWriteTokens: 3 } });
   fireSessionEvent(ctx, { type: 'assistant/message', session: { id: 'S1' }, usage: { inputTokens: 5, outputTokens: 5 } });
-  await wait(50);
+  await wait(65);
   fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'S1', header: {} } });
   await wait(60);
   const f = sseFrames(res)[0];
