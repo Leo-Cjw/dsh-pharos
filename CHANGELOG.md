@@ -2,6 +2,38 @@
 
 本文件记录 dsh-pharos 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.6.5] — 2026-12-21
+
+patch 版：紧急修复 [#54](https://github.com/Leo-Cjw/dsh-pharos/issues/54)（插件会让 DSH 的图片 offload / 重试 / 压缩失效），并汇总 v0.6.4 之后适配 DSH v0.2.3 与新增的能力。
+
+### 紧急修复
+
+- **`agent/request-error` 误拦官方恢复链（#54）**：该钩子是 2 参 waterfall `(payload, next) → Promise<{kind:'retry'}|undefined>`（上游 `runtime-types.ts:390`）。旧实现用 3 参包装，`next` 落到 `meta` 位、实际为 `undefined`，返回 `undefined` 等于 veto 了后续监听，导致 `compaction-image-offload`（超出 `maxRequestImages` 时的图片 offload，`IMAGE_OFFLOAD_REQUIRED`）、`llm-retry`、`compaction-basic` 全部失效。
+  - 现兼容 2/3 参取 `next`，先 `await next()` 并原样返回其结果。
+  - 仅当结果不是 `{kind:'retry'}` 时才发 error / limit 通知与 Webhook，自动 offload、429 重试、自动压缩成功时不再误报。
+  - `next()` 拒绝时错误原样向上传播，不吞。
+
+### 修复与兼容
+
+- 适配 DSH v0.2.3（#39–#43、#19、#22）：`uiSession.sessionStatus` 双轨绑定；`completionFailed` 与手动标未读守卫；`pharosRouteAuth` 仅对 `/trigger`、`/native-activation` 返回 `'anonymous'`；`origin:'side'` 归为 `root`；`pharosApiUrl()` 基于 `document.baseURI`，兼容 `--public-url` 前缀；修复 IPv6 `hostPortOf` 解析。
+- 修复 `/trigger` 鉴权绕过与 Webhook 密钥串台（#9、#10）。
+- 修复停止键双弹通知、fork 回合丢失完成提醒（#11、#12）。
+- 新增 GitHub Actions 三平台 CI（Ubuntu / macOS / Windows，Node 22）。
+
+### 新增
+
+- **Host 侧「需要你」**（#38）：订阅 `approval/request`、`user-questions/request`，审批 / 提问 / 方案确认可进入 SSE 与 Webhook。
+- **碎轮静默** `minTurnDurationMs`（#32，默认 0 关闭）：仅过滤过短的普通完成提醒，不抑制 error / interrupted / limit / needs-you。
+- **DeepSeek 账号告警** `accountAlerts`（#47，默认开启，60 秒冷却）。
+- **定时任务**（#48）：识别 `source.kind === 'schedule'`，通知带 `[定时任务]` 前缀；`scheduleBypassQuietHours`（默认关闭）可让定时任务穿透安静时段。
+- 设置页适配官方 `settings.section.icon`，新增 `plugins.detail.section` 插件健康卡，接入 `useTheme` 并在卸载时清理样式与 toast（#44–#46）。
+
+### 验证
+
+- `npm test`：smoke M1 **423 项** + host **566 项** + Windows 原生通道套件，本地 UTC / Asia/Shanghai / America/Los_Angeles 通过；GitHub Actions 三平台通过。
+- #54 的回归测试用真实 2 参 waterfall 调用，覆盖 retry 静默、未恢复照常通知、拒绝传播、3 参兼容。
+- **未验证**：未在真实 DSH 0.3.0-rc.4 + `maxRequestImages: 10` 环境端到端复现与复验，仅有模拟 waterfall 的单测。
+
 ## [0.6.4] — 2026-10-13
 
 minor 版：修 [issue #1](https://github.com/Leo-Cjw/dsh-pharos/issues/1) —— Windows 上真实事件只有提示音、没有系统通知（而 `POST /trigger` 测试却能弹）。含 Windows 原生通知通道与点击跳转的落地。
