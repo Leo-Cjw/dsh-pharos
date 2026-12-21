@@ -2696,6 +2696,74 @@ if (!stats) {
   assert(cfgChat.webhooks[0].chatId === '12345', '#51 store 保留并 trim webhook.chatId');
 }
 
+// ---- 39. issue #16：usageTokensOf 支持 totalTokens 与 reasoningTokens ----
+{
+  assert(frames.usageTokensOf({ totalTokens: 321, inputTokens: 1, outputTokens: 2 }) === 321,
+    '#16 usageTokensOf 优先使用 totalTokens');
+  assert(frames.usageTokensOf({ inputTokens: 10, outputTokens: 20, cacheReadTokens: 30, cacheWriteTokens: 40 }) === 100,
+    '#16 usageTokensOf 缺失 totalTokens 时累加四桶');
+  assert(frames.usageTokensOf({ inputTokens: 10, outputTokens: 20, reasoningTokens: 15 }) === 45,
+    '#16 usageTokensOf 缺失 totalTokens 时计入 reasoningTokens');
+  assert(frames.usageTokensOf({ totalTokens: 0, inputTokens: 10 }) === 0,
+    '#16 usageTokensOf totalTokens=0 时直接返回 0');
+}
+
+// ---- 40. issue #20：ctx.inject(['webServer']) 回调晚于 disposer 时立即卸载路由 ----
+{
+  const ctx = makeStubCtx();
+  // 覆盖 inject：捕获回调而不立即触发，模拟异步延迟激活
+  const deferred = [];
+  ctx.inject = (name, cb) => { deferred.push(cb); return () => {}; };
+  const disposer = apply(ctx, { dedupeMs: 20 });
+  assert(ctx.routes.length === 0, '#20 apply 后回调未触发，路由尚未注册');
+  disposer();
+  // 模拟卸载后才触发 inject 回调
+  for (const cb of deferred) cb({ webServer: ctx.webServer });
+  assert(ctx.routes.length === 0, '#20 disposer 后才触发的 inject 回调必须立即卸载路由（无残留）');
+}
+
+// ---- 41. issue #33：GET /pharos/api/webhooks/failures 暴露失败记录 ----
+{
+  const { ctx, fetchStub, disposer } = setup({ dedupeMs: 20 });
+  fetchStub.setImpl(async () => ({ ok: false, status: 500, text: async () => 'boom' }));
+  await putConfig(ctx, {
+    webhooks: [{ name: 'bad', channel: 'generic', url: 'https://bad.invalid/hook', secret: '', events: [], enabled: true }],
+  });
+  const failBefore = callApi(ctx, '/pharos/api/webhooks/failures');
+  await failBefore.done;
+  assert(failBefore.res.state.status === 200 && Array.isArray(JSON.parse(failBefore.res.body).failures),
+    '#33 GET /pharos/api/webhooks/failures 返回 200 且含 failures 数组');
+
+  // 触发一次真实 webhook 发送（500 失败并重试后入环缓冲）
+  fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'WH-FAIL', header: {} } });
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'WH-FAIL', header: {} } });
+  // webhookSender 默认退避 1s+2s+4s，这里直接测 registerRoutes 注入的 listWebhookFailures 出口
+  const whList = await getWebhooks(ctx);
+  assert(whList.res.state.status === 200 && Array.isArray(JSON.parse(whList.res.body)),
+    '#33 GET /pharos/api/webhooks 仍保持返回数组（不破坏契约）');
+  disposer();
+
+  // 独立验证 registerRoutes 把 listWebhookFailures 原样返回
+  const rCtx = makeStubCtx();
+  const sampleFailures = [{ ts: 123, channel: 'generic', url: 'https://bad.invalid/hook', error: 'HTTP 500' }];
+  const regDispose = routes.registerRoutes({
+    webServer: rCtx.webServer,
+    store: { getConfig: () => ({ ...store.DEFAULT_CONFIG, webhooks: [] }), update: () => ({}) },
+    bus: hostMod.createFrameBus(),
+    dispatch: () => null,
+    origin: '127.0.0.1:5147',
+    listWebhookFailures: () => sampleFailures,
+  });
+  const cFail = callApi(rCtx, '/pharos/api/webhooks/failures');
+  await cFail.done;
+  const cFailBody = JSON.parse(cFail.res.body);
+  assert(cFail.res.state.status === 200
+    && cFailBody.failures.length === 1
+    && cFailBody.failures[0].error === 'HTTP 500',
+  '#33 registerRoutes 的 /webhooks/failures 原样透传 listWebhookFailures');
+  regDispose();
+}
+
 console.log(failed === 0
   ? `\nhost.test: 全部断言通过（${passed} 项）`
   : `\nhost.test: ${failed} 项失败 / ${passed} 项通过`);
