@@ -2928,6 +2928,44 @@ if (!m1Ready) {
       'Issue #48: 安静时段 + scheduleBypassQuietHours=true 时 scheduled=true error 帧穿透投递');
     ui.teardown();
   }
+
+  // ---- Issue #49, #50 & #51: 客户端子代理分级过滤 + 设置页新控件与推送渠道 ----
+  {
+    localStorage.removeItem('dshPharos.config');
+    const r = m1Reload({ bag: { pageFocus: false } });
+    global.EventSource.instances.length = 0;
+    const ui = m1Apply(r, { extraRows: { SUB49: { id: 'SUB49', displayTitle: '子代理49' } } });
+    const api = r.context.window.__dshPharos;
+    const es = r.ES.instances.at(-1);
+
+    m1a(api.config().subagentFilterMode === 'all', 'Issue #49: 默认 subagentFilterMode=all');
+    m1a(api.config().skipImManagedWebhooks === false, 'Issue #50: 默认 skipImManagedWebhooks=false');
+    api.setConfig({ skipSubagents: false });
+    m1a(api.config().subagentFilterMode === 'none', 'Issue #49: skipSubagents=false 兼容映射为 none');
+    api.setConfig({ subagentFilterMode: 'done-only', doneNotifyMode: 'always', minIntervalMs: 0 });
+    m1a(api.config().skipSubagents === true, 'Issue #49: subagentFilterMode=done-only 保持 skipSubagents=true');
+
+    // done-only 模式下：子代理 SSE done 屏蔽，子代理 SSE error 放行
+    es.dispatch(m1Frame('done', 'SUB49', '子代理完成', { agentType: 'subagent', dedupeKey: 'sub49-done' }), 'pharos');
+    await m1Wait(30);
+    m1a(r.bag.notifications.length === 0, 'Issue #49: done-only 屏蔽子代理 SSE done');
+
+    es.dispatch(m1Frame('error', 'SUB49', '子代理出错', { agentType: 'subagent', dedupeKey: 'sub49-err' }), 'pharos');
+    await m1Wait(30);
+    m1a(r.bag.notifications.filter((n) => n.title === '运行出错').length === 1,
+      'Issue #49: done-only 放行子代理 SSE error');
+
+    // 设置页文案与新渠道契约
+    m1a(codeOnly.includes('"subagentFilterMode"') && codeOnly.includes('仅忽略子代理完成（放行出错与需要你）'),
+      'Issue #49: 设置页包含 subagentFilterMode 三档下拉');
+    m1a(codeOnly.includes('跳过 IM 托管会话的 Webhook 外发'),
+      'Issue #50: 设置页包含 skipImManagedWebhooks 开关');
+    m1a(codeOnly.includes('value: "bark"') && codeOnly.includes('value: "ntfy"') && codeOnly.includes('value: "telegram"'),
+      'Issue #51: 设置页 CHANNELS 包含 bark / ntfy / telegram');
+    m1a(codeOnly.includes('"data-pharos-field": "chatId"'),
+      'Issue #51: 设置页包含 Telegram Chat ID 输入框');
+    ui.teardown();
+  }
 }
 
 console.log(failed + m1Failed === 0

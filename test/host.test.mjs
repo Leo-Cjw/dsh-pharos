@@ -2447,6 +2447,255 @@ if (!stats) {
   }
 }
 
+// ---- 34. DSH 0.3.0：readProjectionSnapshot 优先 getProjections，回退 snapshot ----
+{
+  let gpCalls = 0;
+  let snCalls = 0;
+  const bothCtx = {
+    get(name) {
+      if (name !== 'sessionProjections') return undefined;
+      return {
+        getProjections() { gpCalls++; return { values: { tokenUsage: { input: 10 }, sessionStats: {} } }; },
+        snapshot() { snCalls++; return { values: { tokenUsage: { input: 99 }, sessionStats: {} } }; },
+      };
+    },
+  };
+  const sBoth = stats.readProjectionSnapshot(bothCtx, { id: 'S-PROJ-1' });
+  assert(gpCalls === 1 && snCalls === 0 && sBoth?.values?.tokenUsage?.input === 10,
+    'DSH 0.3.0: readProjectionSnapshot 优先调用 getProjections()');
+
+  let fbCalls = 0;
+  const oldCtx = {
+    get(name) {
+      if (name !== 'sessionProjections') return undefined;
+      return {
+        snapshot() { fbCalls++; return { values: { tokenUsage: { input: 42 }, sessionStats: {} } }; },
+      };
+    },
+  };
+  const sOld = stats.readProjectionSnapshot(oldCtx, { id: 'S-PROJ-2' });
+  assert(fbCalls === 1 && sOld?.values?.tokenUsage?.input === 42,
+    'DSH 0.3.0: 无 getProjections 时回退 snapshot()');
+}
+
+// ---- 35. DSH 0.3.0：user-questions/request 识别 CUA 限时 approval intent ----
+{
+  const { ctx, disposer } = setup({ dedupeMs: 500 });
+  const { res, done } = openStream(ctx);
+  await done;
+  const qHandler = ctx.handlers.get('user-questions/request');
+  let nextCalls = 0;
+  const req = {
+    agent: { id: 'S-CUA', session: { id: 'S-CUA', header: {} } },
+    questions: [{
+      id: 'q1',
+      question: 'Allow Finder?',
+      intent: {
+        kind: 'approval',
+        approve: 'Allow',
+        reject: 'Deny',
+        subject: { name: 'Finder' },
+        display: { question: { zh: '允许操作 Finder', en: 'Allow Finder access' } },
+      },
+    }],
+    timeout: { id: 'to-1' },
+  };
+  await qHandler(req, () => { nextCalls++; return Promise.resolve({ answers: [] }); });
+  await wait(40);
+  const f = sseFrames(res).find((x) => x.sessionId === 'S-CUA');
+  assert(nextCalls === 1, 'DSH 0.3.0: CUA approval intent 放行 next()');
+  assert(!!f && f.kind === 'needs-you' && f.subtype === 'approval',
+    'DSH 0.3.0: CUA approval intent 归类为 subtype=approval');
+  assert(!!f && f.note.includes('限时审批') && f.note.includes('Finder') && f.note.includes('允许操作 Finder'),
+    'DSH 0.3.0: CUA 限时审批文案包含 限时审批 / subject / display.question.zh');
+  assert(!!f && f.dedupeKey === 'needs-you:S-CUA:approval:to-1',
+    'DSH 0.3.0: CUA 限时审批使用 timeout.id 作为去重键');
+  disposer();
+}
+
+// ---- 36. issue #49：subagentFilterMode 三档过滤与 skipSubagents 双向兼容 ----
+{
+  const base = store.normalizeConfig({});
+  assert(base.subagentFilterMode === 'all' && base.skipSubagents === true,
+    '#49 默认 subagentFilterMode=all 且 skipSubagents=true');
+
+  const mFalse = store.applyPutBody(base, { skipSubagents: false });
+  assert(mFalse.subagentFilterMode === 'none' && mFalse.skipSubagents === false,
+    '#49 skipSubagents=false → subagentFilterMode=none');
+
+  const mTrue = store.applyPutBody(mFalse, { skipSubagents: true });
+  assert(mTrue.subagentFilterMode === 'all' && mTrue.skipSubagents === true,
+    '#49 skipSubagents=true → subagentFilterMode=all');
+
+  const mDoneOnly = store.applyPutBody(mTrue, { subagentFilterMode: 'done-only' });
+  assert(mDoneOnly.subagentFilterMode === 'done-only' && mDoneOnly.skipSubagents === true,
+    '#49 subagentFilterMode=done-only 同步 skipSubagents=true');
+
+  const mInvalid = store.applyPutBody(mDoneOnly, { subagentFilterMode: 'bogus' });
+  assert(mInvalid.subagentFilterMode === 'done-only' && mInvalid.skipSubagents === true,
+    '#49 非法 subagentFilterMode 回退当前合法值');
+
+  assert(frames.shouldFilterSubagentFrame({ agentType: 'subagent', kind: 'done' }, { subagentFilterMode: 'done-only' }) === true,
+    '#49 done-only 过滤子代理 done');
+  assert(frames.shouldFilterSubagentFrame({ agentType: 'subagent', kind: 'error' }, { subagentFilterMode: 'done-only' }) === false,
+    '#49 done-only 放行子代理 error');
+  assert(frames.shouldFilterSubagentFrame({ agentType: 'subagent', kind: 'needs-you' }, { subagentFilterMode: 'done-only' }) === false,
+    '#49 done-only 放行子代理 needs-you');
+  assert(frames.shouldFilterSubagentFrame({ agentType: 'subagent', kind: 'limit' }, { subagentFilterMode: 'done-only' }) === false,
+    '#49 done-only 放行子代理 limit');
+
+  const { ctx, fetchStub, disposer } = setup({ dedupeMs: 20 });
+  fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+  await putConfig(ctx, {
+    subagentFilterMode: 'done-only',
+    webhooks: [{ name: 'w49', channel: 'generic', url: 'https://x.invalid/w49', secret: '', events: [], enabled: true }],
+  });
+  const subSess = { id: 'SUB-49', header: { origin: 'subagent', delegationDepth: 1 } };
+  fireSessionEvent(ctx, { type: 'turn/start', session: subSess });
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: subSess });
+  await wait(40);
+  assert(fetchStub.calls.length === 0, '#49 done-only 模式下子代理 done 不推 webhook');
+
+  fireSessionEvent(ctx, { type: 'turn/start', session: subSess });
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error' }, session: subSess });
+  await wait(40);
+  assert(fetchStub.calls.length === 1, '#49 done-only 模式下子代理 error 正常推 webhook');
+
+  fetchStub.reset();
+  ctx.handlers.get('approval/request')(
+    { callId: 'sub-app-49', toolName: 'bash', agent: { id: 'SUB-49', session: subSess } },
+    () => Promise.resolve('allowed-once'),
+  );
+  await wait(40);
+  assert(fetchStub.calls.length === 1, '#49 done-only 模式下子代理 needs-you 正常推 webhook');
+  disposer();
+}
+
+// ---- 37. issue #50：IM 托管会话跳过 Webhook 外发（未装 IM 插件零报错）----
+{
+  // (a) im/session/created + skipImManagedWebhooks=true → 跳过 webhook，保留 SSE
+  const { ctx, fetchStub, disposer } = setup({ dedupeMs: 20 });
+  fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+  await putConfig(ctx, {
+    skipImManagedWebhooks: true,
+    webhooks: [{ name: 'w50', channel: 'generic', url: 'https://x.invalid/w50', secret: '', events: [], enabled: true }],
+  });
+  const { res, done } = openStream(ctx);
+  await done;
+
+  const imCreated = ctx.handlers.get('im/session/created');
+  const imReset = ctx.handlers.get('im/session/reset');
+  assert(typeof imCreated === 'function' && typeof imReset === 'function',
+    '#50 已订阅 im/session/created 与 im/session/reset');
+
+  imCreated({ sessionId: 'IM-1' });
+  const imSess = { id: 'IM-1', header: {} };
+  fireSessionEvent(ctx, { type: 'turn/start', session: imSess });
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: imSess });
+  await wait(40);
+  assert(fetchStub.calls.length === 0, '#50 IM 托管会话跳过 webhook 外发');
+  assert(sseFrames(res).some((f) => f.sessionId === 'IM-1' && f.kind === 'done'),
+    '#50 IM 托管会话仍正常广播 SSE 帧');
+
+  // im/session/reset 移除旧会话后，再发可推 webhook
+  imReset({ sessionId: 'IM-1' });
+  fireSessionEvent(ctx, { type: 'turn/start', session: imSess });
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: imSess });
+  await wait(40);
+  assert(fetchStub.calls.length === 1, '#50 im/session/reset 后旧会话移出托管集合');
+
+  // (b) user/message source.kind='im' 同样识别
+  fetchStub.reset();
+  const imMsgSess = { id: 'IM-2', header: {} };
+  fireSessionEvent(ctx, { type: 'user/message', session: imMsgSess, source: { kind: 'im' } });
+  fireSessionEvent(ctx, { type: 'turn/start', session: imMsgSess });
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: imMsgSess });
+  await wait(40);
+  assert(fetchStub.calls.length === 0, '#50 user/message source.kind=im 标记后跳过 webhook');
+
+  // (c) skipImManagedWebhooks=false 时正常外发
+  await putConfig(ctx, { skipImManagedWebhooks: false });
+  fetchStub.reset();
+  fireSessionEvent(ctx, { type: 'turn/start', session: imMsgSess });
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: imMsgSess });
+  await wait(40);
+  assert(fetchStub.calls.length === 1, '#50 skipImManagedWebhooks=false 时 IM 会话正常外发 webhook');
+  disposer();
+
+  // (d) 惰性查询 ctx.im.sessions.of(sid)
+  const { ctx: ctx2, fetchStub: fs2, disposer: d2 } = setup({ dedupeMs: 20 });
+  fs2.setImpl(async () => fs2.okJson({ ok: true }));
+  ctx2.provide('im', { sessions: { of: (id) => (id === 'IM-SVC' ? { sessionId: id } : undefined) } });
+  await putConfig(ctx2, {
+    skipImManagedWebhooks: true,
+    webhooks: [{ name: 'w50b', channel: 'generic', url: 'https://x.invalid/w50b', secret: '', events: [], enabled: true }],
+  });
+  const svcSess = { id: 'IM-SVC', header: {} };
+  fireSessionEvent(ctx2, { type: 'turn/start', session: svcSess });
+  fireSessionEvent(ctx2, { type: 'turn/end', reason: { kind: 'completed' }, session: svcSess });
+  await wait(40);
+  assert(fs2.calls.length === 0, '#50 惰性查询 ctx.im.sessions.of() 命中时跳过 webhook');
+  d2();
+}
+
+// ---- 38. issue #51：Bark / ntfy / Telegram Bot 推送适配器 ----
+{
+  const sampleDone = { kind: 'done', sessionId: 'S51', sessionTitle: '中文会话', note: '任务完成', ts: Date.now() };
+  const sampleErr = { kind: 'error', sessionId: 'S51', sessionTitle: 'Err <Tag> & Co', note: 'fail <1>', ts: Date.now() };
+
+  // Bark
+  const barkDone = webhook.buildWebhookRequest({ channel: 'bark', url: 'https://api.day.app/devkey', secret: 'btok' }, sampleDone);
+  assert(barkDone.headers.authorization === 'Bearer btok', '#51 Bark 携带 Bearer token');
+  assert(barkDone.body.group === 'dsh-pharos' && barkDone.body.level === 'active' && barkDone.body.title === '中文会话',
+    '#51 Bark done 载荷正确（level=active）');
+  const barkErr = webhook.buildWebhookRequest({ channel: 'bark', url: 'https://api.day.app/devkey' }, sampleErr);
+  assert(barkErr.body.level === 'timeSensitive' && !barkErr.headers.authorization,
+    '#51 Bark error 使用 timeSensitive 且无 secret 时不带 Authorization');
+
+  // ntfy
+  const ntfyReq = webhook.buildWebhookRequest({ channel: 'ntfy', url: 'https://ntfy.sh/pharos-topic', secret: 'ntok' }, sampleDone);
+  assert(ntfyReq.headers['content-type'].startsWith('text/plain'), '#51 ntfy 使用 text/plain');
+  assert(ntfyReq.headers['X-Title'].startsWith('=?UTF-8?B?'), '#51 ntfy 中文标题做 RFC 2047 编码');
+  assert(ntfyReq.headers['X-Priority'] === '3' && ntfyReq.headers['X-Tags'] === 'white_check_mark',
+    '#51 ntfy done priority/tags 正确');
+  assert(ntfyReq.headers.authorization === 'Bearer ntok' && typeof ntfyReq.body === 'string',
+    '#51 ntfy Bearer token 与纯文本 body');
+
+  const ntfyErr = webhook.buildWebhookRequest({ channel: 'ntfy', url: 'https://ntfy.sh/pharos-topic' }, sampleErr);
+  assert(ntfyErr.headers['X-Priority'] === '4' && ntfyErr.headers['X-Tags'] === 'x',
+    '#51 ntfy error priority=4 / tags=x');
+
+  // ntfy send() 实际发出纯文本 body（不被 JSON.stringify 加引号）
+  let sentBody = null;
+  const sender = webhook.createWebhookSender({
+    fetchImpl: async (_url, init) => { sentBody = init.body; return { ok: true, status: 200, text: async () => 'ok' }; },
+    maxRetries: 0,
+  });
+  await sender.send({ channel: 'ntfy', url: 'https://ntfy.sh/pharos-topic' }, sampleDone, {});
+  assert(sentBody === '任务完成', '#51 createWebhookSender 对 ntfy 发送纯文本正文（不 JSON.stringify）');
+
+  // Telegram
+  const tgReq = webhook.buildWebhookRequest(
+    { channel: 'telegram', url: 'https://api.telegram.org', secret: '123:ABC', chatId: ' -100999 ' },
+    sampleErr,
+  );
+  assert(tgReq.url === 'https://api.telegram.org/bot123:ABC/sendMessage', '#51 Telegram 自动拼接 /bot<secret>/sendMessage');
+  assert(tgReq.body.chat_id === '-100999' && tgReq.body.parse_mode === 'HTML' && tgReq.body.disable_web_page_preview === true,
+    '#51 Telegram body 含 trimmed chat_id / HTML / disable_web_page_preview');
+  assert(tgReq.body.text.includes('<b>Err &lt;Tag&gt; &amp; Co</b>') && tgReq.body.text.includes('fail &lt;1&gt;'),
+    '#51 Telegram HTML 正确转义 < > &');
+
+  const tgRaw = webhook.buildWebhookRequest(
+    { channel: 'telegram', url: 'https://api.telegram.org/botXYZ/sendMessage', secret: 'ignored', chatId: '42' },
+    sampleDone,
+  );
+  assert(tgRaw.url === 'https://api.telegram.org/botXYZ/sendMessage', '#51 Telegram URL 已含 /bot 时不重复拼接');
+
+  // store.chatId 保留与去空白
+  const cfgChat = store.normalizeConfig({ webhooks: [{ name: 'tg', channel: 'telegram', url: 'https://api.telegram.org', chatId: ' 12345 ' }] });
+  assert(cfgChat.webhooks[0].chatId === '12345', '#51 store 保留并 trim webhook.chatId');
+}
+
 console.log(failed === 0
   ? `\nhost.test: 全部断言通过（${passed} 项）`
   : `\nhost.test: ${failed} 项失败 / ${passed} 项通过`);
