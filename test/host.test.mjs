@@ -154,7 +154,7 @@ const profileName = 'test';
 const profileDir = path.join(DSH_HOME, 'profiles', profileName);
 fs.mkdirSync(profileDir, { recursive: true });
 
-function setup({ dedupeMs, profileContext, config } = {}) {
+function setup({ dedupeMs, accountAlertCooldownMs, profileContext, config } = {}) {
   // 隔离：每个测试独立 store，落盘文件一律重置（避免前段配置——quietHours/apiToken/
   // jobEvents——泄漏到后段）
   try { fs.rmSync(path.join(profileDir, 'pharos.json'), { force: true }); } catch { /* */ }
@@ -167,7 +167,10 @@ function setup({ dedupeMs, profileContext, config } = {}) {
   globalThis.fetch = fetchStub;
   const ctx = makeStubCtx();
   ctx.provide('profileContext', profileContext ?? { name: profileName });
-  const disposer = apply(ctx, { ...(dedupeMs ? { dedupeMs } : {}) });
+  const disposer = apply(ctx, {
+    ...(dedupeMs !== undefined ? { dedupeMs } : {}),
+    ...(accountAlertCooldownMs !== undefined ? { accountAlertCooldownMs } : {}),
+  });
   materializeWebServer(ctx);
   return { ctx, fetchStub, disposer };
 }
@@ -176,6 +179,7 @@ function getStreamHandle(ctx) {
   const route = ctx.routes.find((r) => r.path === '/pharos/api');
   return route ? route.handler : null;
 }
+const RealDate = globalThis.Date;
 function callApi(ctx, url, { method = 'GET', headers, remoteAddress, body, waitEnd = true } = {}) {
   const handler = getStreamHandle(ctx);
   const res = makeRes();
@@ -186,10 +190,11 @@ function callApi(ctx, url, { method = 'GET', headers, remoteAddress, body, waitE
   } catch (e) { rejected = e; res.state.threw = e; }
   // routes.js 前缀分发是 fire-and-forget（Promise.resolve(handle(...)).catch(...)，
   // 不返回给调用方）——轮询 res.end 才拿到异步 handler 的最终状态。
+  // 用 RealDate.now() 而非 Date.now()：避免 freezeDate() 冻住时钟导致 SSE waitEnd:false 死循环。
   const done = (async () => {
     if (rejected) return res;
-    const deadline = Date.now() + (waitEnd ? 500 : 20);
-    while (!res.state.ended && Date.now() < deadline) await wait(5);
+    const deadline = RealDate.now() + (waitEnd ? 500 : 20);
+    while (!res.state.ended && RealDate.now() < deadline) await wait(5);
     return res;
   })();
   return { res, done, url };
@@ -216,9 +221,17 @@ const trigger = async (ctx, opts = {}) => {
   return c;
 };
 
-function fireSessionEvent(ctx, { type, reason, session, usage }) {
+function fireSessionEvent(ctx, { type, reason, session, usage, source }) {
   const h = ctx.handlers.get('session/event');
-  const event = { type, data: { turn: { id: 't1' }, ...(reason ? { reason } : {}), ...(usage !== undefined ? { usage } : {}) } };
+  const event = {
+    type,
+    data: {
+      turn: { id: 't1' },
+      ...(reason ? { reason } : {}),
+      ...(usage !== undefined ? { usage } : {}),
+      ...(source !== undefined ? { source } : {}),
+    },
+  };
   const sess = session ?? { id: 'S1', header: {} };
   h(sess, event);
 }
@@ -228,7 +241,6 @@ function fireAgentEvent(ctx, name, payload) {
 }
 
 // ---------- Date 冻结（quiet hours 行为用） ----------
-const RealDate = globalThis.Date;
 function freezeDate(ts) {
   class FakeDate extends RealDate { constructor(...a) { super(...(a.length ? a : [ts])); } static now() { return ts; } }
   FakeDate.parse = RealDate.parse; FakeDate.UTC = RealDate.UTC;
@@ -288,7 +300,7 @@ if (frames && typeof frames.mapTurnEndReason === 'function') {
   fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'S1', header: {} } });
   fireSessionEvent(ctx, { type: 'assistant/message', session: { id: 'S1' }, usage: { inputTokens: 10, outputTokens: 20, cacheReadTokens: 2, cacheWriteTokens: 3 } });
   fireSessionEvent(ctx, { type: 'assistant/message', session: { id: 'S1' }, usage: { inputTokens: 5, outputTokens: 5 } });
-  await wait(50);
+  await wait(65);
   fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'S1', header: {} } });
   await wait(60);
   const f = sseFrames(res)[0];
@@ -1948,6 +1960,413 @@ if (!stats) {
   assert(doneFrame && doneFrame.agentType === 'root', '#42 黑盒：/side 会话 done 帧 agentType=root');
   assert(!allFrames.some((f) => f.kind === 'agents'), '#42 黑盒：/side 会话不产出 agents 登记帧');
   disposer();
+}
+
+// ---- 28. Batch 2 配置键默认值与类型校验（minTurnDurationMs / accountAlerts / scheduleBypassQuietHours）----
+{
+  const { DEFAULT_CONFIG, normalizeConfig, applyPutBody } = store;
+  assert(DEFAULT_CONFIG.minTurnDurationMs === 0, 'Batch2 DEFAULT_CONFIG.minTurnDurationMs=0');
+  assert(DEFAULT_CONFIG.accountAlerts === true, 'Batch2 DEFAULT_CONFIG.accountAlerts=true');
+  assert(DEFAULT_CONFIG.scheduleBypassQuietHours === false, 'Batch2 DEFAULT_CONFIG.scheduleBypassQuietHours=false');
+
+  // normalizeConfig 清洗畸形值
+  const normBad = normalizeConfig({ minTurnDurationMs: -100, accountAlerts: 'yes', scheduleBypassQuietHours: 1 });
+  assert(normBad.minTurnDurationMs === 0, 'Batch2 normalizeConfig: 负 minTurnDurationMs → 0');
+  assert(normBad.accountAlerts === true, 'Batch2 normalizeConfig: 非布尔 accountAlerts → true');
+  assert(normBad.scheduleBypassQuietHours === false, 'Batch2 normalizeConfig: 非布尔 scheduleBypassQuietHours → false');
+  assert(normalizeConfig({ minTurnDurationMs: Number.NaN }).minTurnDurationMs === 0, 'Batch2 normalizeConfig: NaN minTurnDurationMs → 0');
+  assert(normalizeConfig({ minTurnDurationMs: Infinity }).minTurnDurationMs === 0, 'Batch2 normalizeConfig: Infinity minTurnDurationMs → 0');
+
+  // applyPutBody 保留有效值并拒绝畸形值
+  const cur = { ...DEFAULT_CONFIG, minTurnDurationMs: 5000, accountAlerts: false, scheduleBypassQuietHours: true };
+  const putBad = applyPutBody(cur, { minTurnDurationMs: -1, accountAlerts: 'nope', scheduleBypassQuietHours: 'true' });
+  assert(putBad.minTurnDurationMs === 5000, 'Batch2 applyPutBody: 畸形 minTurnDurationMs 保留原值');
+  assert(putBad.accountAlerts === false, 'Batch2 applyPutBody: 非布尔 accountAlerts 保留原值');
+  assert(putBad.scheduleBypassQuietHours === true, 'Batch2 applyPutBody: 非布尔 scheduleBypassQuietHours 保留原值');
+
+  // HTTP 往返持久化
+  const { ctx, disposer } = setup();
+  const d0 = JSON.parse((await getConfig(ctx)).res.body);
+  assert(d0.minTurnDurationMs === 0 && d0.accountAlerts === true && d0.scheduleBypassQuietHours === false,
+    'Batch2 GET /config 返回三个新配置默认值');
+  await putConfig(ctx, { minTurnDurationMs: 4500, accountAlerts: false, scheduleBypassQuietHours: true });
+  const d1 = JSON.parse((await getConfig(ctx)).res.body);
+  assert(d1.minTurnDurationMs === 4500 && d1.accountAlerts === false && d1.scheduleBypassQuietHours === true,
+    'Batch2 PUT /config 正确持久化三个新配置键');
+  disposer();
+}
+
+// ---- 29. issue #38：Host 侧 needs-you 帧（approval/request & user-questions/request）+ Webhook ----
+{
+  // 白盒：frames + webhook KIND_LABELS / renderTemplate
+  assert(frames.HOST_KINDS.has('needs-you'), '#38 HOST_KINDS 包含 needs-you');
+  const nyFrame = frames.makeFrame({
+    kind: 'needs-you',
+    subtype: 'approval',
+    sessionId: 'S-NY',
+    sessionTitle: '构建项目',
+    toolName: 'bash',
+    reason: '删除临时文件',
+    question: '确认执行？',
+    questions: ['确认执行？', '附加说明'],
+    note: frames.noteFor('needs-you', { sessionTitle: '构建项目', detail: '审批 bash（删除临时文件）' }),
+  });
+  assert(nyFrame.severity === 'warn', '#38 needs-you 帧 severity=warn');
+  assert(nyFrame.question === '确认执行？' && Array.isArray(nyFrame.questions) && nyFrame.questions.length === 2,
+    '#38 makeFrame 保留 question 与 questions');
+  assert(frames.noteFor('needs-you', { sessionTitle: '构建项目', detail: '审批 bash', omitTitle: true }) === '需要你操作 审批 bash',
+    '#38 noteFor(needs-you, omitTitle=true) 无悬空冒号');
+  assert(webhook.renderTemplate('{kindLabel}', nyFrame) === '需要你', '#38 webhook {kindLabel} 渲染 needs-you → 需要你');
+  const renderedNy = webhook.renderTemplate('### {title}\n\n**{kindLabel}**\n\n{note}\n\n> {summary}\n> {time}', nyFrame);
+  assert(renderedNy.includes('**需要你**'), '#38 模板渲染包含需要你标签');
+  assert(!renderedNy.includes('「构建项目」') && !renderedNy.includes('需要你操作：'),
+    '#38 模板含 {title} 时 stripNoteTitle 剥离会话名且不留悬空冒号');
+  assert(renderedNy.includes('审批 bash（删除临时文件）'),
+    '#38 模板含 {summary} 时不会误剥 approval 括号内的原因');
+
+  // 黑盒：approval/request 与 user-questions/request（normal question + plan-review）
+  const { ctx, fetchStub, disposer } = setup({ dedupeMs: 100 });
+  fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+  await putConfig(ctx, {
+    skipSubagents: true,
+    webhooks: [
+      { name: 'ny-only', channel: 'generic', url: 'https://x.invalid/ny', secret: '', events: ['needs-you'], enabled: true },
+      { name: 'done-only', channel: 'generic', url: 'https://x.invalid/done', secret: '', events: ['done'], enabled: true },
+      { name: 'all-wecom', channel: 'wecom', url: 'https://x.invalid/all', secret: 'sk', events: [], enabled: true, template: '{kindLabel} | {title} | {note}' },
+    ],
+  });
+  const { res, done } = openStream(ctx);
+  await done;
+
+  const rootSess = {
+    id: 'S-APP',
+    header: {},
+    events: [{ type: 'session/title', data: { title: '部署发布' } }],
+  };
+  const approvalHandler = ctx.handlers.get('approval/request');
+  assert(typeof approvalHandler === 'function', '#38 已订阅 approval/request');
+
+  // 2 参 waterfall (req, next)：必须调用并返回 next() 的结果
+  let nextCalled = 0;
+  const sentinel = { decision: 'allow' };
+  const ret1 = approvalHandler(
+    { callId: 'call-1', toolName: 'bash', displayReason: { zh: '运行 rm -rf dist' }, agent: { id: 'S-APP', session: rootSess } },
+    () => { nextCalled++; return sentinel; },
+  );
+  assert(nextCalled === 1 && ret1 === sentinel, '#38 approval/request (2-arg) 始终调用并返回 next()');
+  await wait(80);
+  let all = sseFrames(res);
+  const fApp = all.find((f) => f.kind === 'needs-you' && f.subtype === 'approval');
+  assert(!!fApp, '#38 approval/request 产出 needs-you 帧');
+  assert(fApp && fApp.sessionId === 'S-APP' && fApp.sessionTitle === '部署发布', '#38 approval 帧带会话 ID 与标题');
+  assert(fApp && fApp.toolName === 'bash' && fApp.reason === '运行 rm -rf dist', '#38 approval 帧提取 toolName 与 displayReason.zh');
+  assert(fApp && fApp.dedupeKey === 'needs-you:S-APP:approval:call-1', '#38 approval dedupeKey 含 callId');
+  assert(fApp && fApp.note.includes('审批 bash（运行 rm -rf dist）'), '#38 approval note 含工具与原因');
+
+  // Webhook 路由校验：ny-only + all-wecom 收到，done-only 不收
+  assert(fetchStub.calls.some((c) => c.url.includes('/ny')), '#38 events=[needs-you] webhook 收到 approval');
+  assert(!fetchStub.calls.some((c) => c.url.includes('/done')), '#38 events=[done] webhook 不收 needs-you');
+  const allCall = fetchStub.calls.find((c) => c.url.includes('/all'));
+  assert(!!allCall && JSON.parse(allCall.opts.body).markdown.content.startsWith('需要你 | 部署发布 | '),
+    '#38 wecom 模板 {kindLabel} 渲染为「需要你」');
+
+  // 重复 callId 去重
+  fetchStub.reset();
+  let nextDup = 0;
+  approvalHandler(
+    { callId: 'call-1', toolName: 'bash', reason: 'dup', agent: { id: 'S-APP', session: rootSess } },
+    () => { nextDup++; return 'ok'; },
+  );
+  await wait(50);
+  assert(nextDup === 1, '#38 重复 callId 仍正常调用 next()');
+  assert(sseFrames(res).filter((f) => f.dedupeKey === 'needs-you:S-APP:approval:call-1').length === 1,
+    '#38 窗口内相同 callId 去重不重复出帧');
+  assert(fetchStub.calls.length === 0, '#38 去重丢弃不重复推 webhook');
+
+  // 3 参 waterfall (payload, meta, next) + subagent skipSubagents 尊重
+  const subSess = { id: 'S-SUB-APP', header: { origin: 'subagent' } };
+  let next3 = 0;
+  const ret3 = approvalHandler(
+    { callId: 'call-sub', toolName: 'edit', reason: '子代理编辑' },
+    { session: subSess },
+    () => { next3++; return 'next-3'; },
+  );
+  assert(next3 === 1 && ret3 === 'next-3', '#38 approval/request (3-arg) 正确识别并调用返回 next()');
+  await wait(60);
+  assert(sseFrames(res).some((f) => f.sessionId === 'S-SUB-APP' && f.agentType === 'subagent'),
+    '#38 子代理 approval 帧标记 agentType=subagent');
+  assert(fetchStub.calls.length === 0, '#38 skipSubagents=true 时子代理 needs-you 不推 webhook');
+
+  // user-questions/request：普通提问 + plan-review
+  const uqHandler = ctx.handlers.get('user-questions/request');
+  assert(typeof uqHandler === 'function', '#38 已订阅 user-questions/request');
+  fetchStub.reset();
+  let uqNext1 = 0;
+  const uqRet1 = uqHandler(
+    {
+      agent: { id: 'S-APP', session: rootSess },
+      wait: { callId: 'q-call-1' },
+      questions: [{ id: 'q1', question: '选择哪种数据库？' }, { id: 'q2', question: '是否开启 TLS？' }],
+    },
+    () => { uqNext1++; return 'uq-ok'; },
+  );
+  assert(uqNext1 === 1 && uqRet1 === 'uq-ok', '#38 user-questions/request 调用并返回 next()');
+  await wait(60);
+  const fQ = sseFrames(res).find((f) => f.subtype === 'question');
+  assert(!!fQ && fQ.kind === 'needs-you', '#38 user-questions 普通提问产出 needs-you (subtype=question)');
+  assert(fQ && fQ.question === '选择哪种数据库？' && fQ.questions.length === 2, '#38 question/questions 字段完整');
+  assert(fQ && fQ.dedupeKey === 'needs-you:S-APP:question:q-call-1', '#38 question dedupeKey 使用 wait.callId');
+  assert(fQ && fQ.note.includes('提问：选择哪种数据库？'), '#38 question note 包含提问内容');
+  assert(fetchStub.calls.some((c) => c.url.includes('/ny')), '#38 question 推送至 needs-you webhook');
+
+  // plan-review 识别
+  fetchStub.reset();
+  let uqNext2 = 0;
+  uqHandler(
+    {
+      agent: { id: 'S-APP', session: rootSess },
+      questions: [{ id: 'pr-1', question: '请确认重构方案', intent: { kind: 'plan-review' } }],
+    },
+    () => { uqNext2++; return 'pr-ok'; },
+  );
+  assert(uqNext2 === 1, '#38 plan-review 调用 next()');
+  await wait(60);
+  const fPr = sseFrames(res).find((f) => f.subtype === 'plan-review');
+  assert(!!fPr && fPr.kind === 'needs-you', '#38 plan-review 产出 needs-you (subtype=plan-review)');
+  assert(fPr && fPr.dedupeKey === 'needs-you:S-APP:plan-review:pr-1', '#38 plan-review dedupeKey 回退 questions[0].id');
+  assert(fPr && fPr.note.includes('方案确认：请确认重构方案'), '#38 plan-review note 含方案确认文案');
+  assert(fetchStub.calls.some((c) => c.url.includes('/ny')), '#38 plan-review 推送至 needs-you webhook');
+  disposer();
+}
+
+// ---- 30. issue #32：minTurnDurationMs 短回合静默（仅限 done，永不拦截其他事件）----
+{
+  const baseTs = new RealDate(2026, 0, 2, 12, 0, 0).getTime();
+  freezeDate(baseTs);
+  try {
+    const { ctx, disposer } = setup({ config: { minTurnDurationMs: 5000 } });
+    const { res, done } = openStream(ctx);
+    await done;
+
+    // 1) 快速 turn/end completed（1s < 5s）→ 抑制
+    const sFast = { id: 'S-FAST', header: {} };
+    fireSessionEvent(ctx, { type: 'turn/start', session: sFast });
+    freezeDate(baseTs + 1000);
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: sFast });
+    // 紧跟 agent/status idle 也不应补发（record 已被消费）
+    fireAgentEvent(ctx, 'agent/status', { status: 'idle', agent: { id: 'S-FAST', session: sFast } });
+    await wait(50);
+    assert(!sseFrames(res).some((f) => f.sessionId === 'S-FAST'), '#32 短回合 turn/end done (1s < 5s) 被抑制');
+
+    // 2) 快速 agent/status idle 兜底 done（2s < 5s）→ 抑制
+    const sIdleFast = { id: 'S-IDLE-FAST', header: {} };
+    freezeDate(baseTs + 10000);
+    fireSessionEvent(ctx, { type: 'turn/start', session: sIdleFast });
+    freezeDate(baseTs + 12000);
+    fireAgentEvent(ctx, 'agent/status', { status: 'idle', agent: { id: 'S-IDLE-FAST', session: sIdleFast } });
+    await wait(50);
+    assert(!sseFrames(res).some((f) => f.sessionId === 'S-IDLE-FAST'), '#32 短回合 agent/status idle 兜底 done (2s < 5s) 被抑制');
+
+    // 3) 长回合 turn/end completed（5s >= 5s）→ 正常产出
+    const sLong = { id: 'S-LONG', header: {} };
+    freezeDate(baseTs + 20000);
+    fireSessionEvent(ctx, { type: 'turn/start', session: sLong });
+    freezeDate(baseTs + 25000);
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: sLong });
+    await wait(50);
+    assert(sseFrames(res).some((f) => f.sessionId === 'S-LONG' && f.kind === 'done' && f.durationMs === 5000),
+      '#32 达到阈值 turn/end done (5s >= 5s) 正常产出');
+
+    // 4) 长回合 agent/status idle 兜底（6s >= 5s）→ 正常产出
+    const sIdleLong = { id: 'S-IDLE-LONG', header: {} };
+    freezeDate(baseTs + 30000);
+    fireSessionEvent(ctx, { type: 'turn/start', session: sIdleLong });
+    freezeDate(baseTs + 36000);
+    fireAgentEvent(ctx, 'agent/status', { status: 'idle', agent: { id: 'S-IDLE-LONG', session: sIdleLong } });
+    await wait(50);
+    assert(sseFrames(res).some((f) => f.sessionId === 'S-IDLE-LONG' && f.kind === 'done' && f.durationMs === 6000),
+      '#32 达到阈值 agent/status idle 兜底 done (6s >= 5s) 正常产出');
+
+    // 5) 永不抑制 error / interrupted / limit / needs-you（即使耗时极短 100ms < 5s）
+    for (const [sid, reasonKind, wantKind] of [
+      ['S-ERR-FAST', 'error', 'error'],
+      ['S-INT-FAST', 'aborted', 'interrupted'],
+      ['S-LIM-FAST', 'max-tokens', 'limit'],
+    ]) {
+      const s = { id: sid, header: {} };
+      freezeDate(baseTs + 40000);
+      fireSessionEvent(ctx, { type: 'turn/start', session: s });
+      freezeDate(baseTs + 40100);
+      fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: reasonKind }, session: s });
+    }
+    ctx.handlers.get('approval/request')(
+      { callId: 'fast-ny', toolName: 'bash', agent: { id: 'S-NY-FAST', session: { id: 'S-NY-FAST', header: {} } } },
+      () => {},
+    );
+    await wait(60);
+    const fs32 = sseFrames(res);
+    assert(fs32.some((f) => f.sessionId === 'S-ERR-FAST' && f.kind === 'error'), '#32 minTurnDurationMs 永不抑制 error');
+    assert(fs32.some((f) => f.sessionId === 'S-INT-FAST' && f.kind === 'interrupted'), '#32 minTurnDurationMs 永不抑制 interrupted');
+    assert(fs32.some((f) => f.sessionId === 'S-LIM-FAST' && f.kind === 'limit'), '#32 minTurnDurationMs 永不抑制 limit');
+    assert(fs32.some((f) => f.sessionId === 'S-NY-FAST' && f.kind === 'needs-you'), '#32 minTurnDurationMs 永不抑制 needs-you');
+
+    disposer();
+  } finally { unfreezeDate(); }
+}
+
+// ---- 31. issue #47：DeepSeek 账号过期 / 需要登录告警 + 开关 + 冷却 ----
+{
+  assert(hostMod.ACCOUNT_ALERT_COOLDOWN_MS === 60_000, '#47 默认 ACCOUNT_ALERT_COOLDOWN_MS=60000');
+  const baseTs = new RealDate(2026, 0, 2, 14, 0, 0).getTime();
+  freezeDate(baseTs);
+  try {
+    const { ctx, fetchStub, disposer } = setup({ dedupeMs: 20, accountAlertCooldownMs: 1000 });
+    fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+    await putConfig(ctx, {
+      webhooks: [{ name: 'acc', channel: 'generic', url: 'https://x.invalid/acc', secret: '', events: ['error'], enabled: true }],
+    });
+    const { res, done } = openStream(ctx);
+    await done;
+
+    const expiredH = ctx.handlers.get('deepseek-account/session-expired');
+    const signInH = ctx.handlers.get('deepseek-account/model-sign-in-required');
+    assert(typeof expiredH === 'function', '#47 已订阅 deepseek-account/session-expired');
+    assert(typeof signInH === 'function', '#47 已订阅 deepseek-account/model-sign-in-required');
+
+    // 首次 session-expired → 产 error 帧 + webhook
+    expiredH();
+    await wait(50);
+    const fExp = sseFrames(res).find((f) => f.subtype === 'account-expired');
+    assert(!!fExp && fExp.kind === 'error' && fExp.sessionId === 'account' && fExp.sessionTitle === 'DeepSeek 账号',
+      '#47 session-expired 产出 error 帧（sessionId=account）');
+    assert(fExp && fExp.failure?.code === 'ACCOUNT_SESSION_EXPIRED' && fExp.dedupeKey === 'error:account:session-expired',
+      '#47 session-expired 带正确 failure.code 与 dedupeKey');
+    assert(fetchStub.calls.length === 1, '#47 session-expired 触发 webhook');
+
+    // 冷却期内（500ms > dedupeMs 20ms，但 < cooldown 1000ms）重复触发被抑制
+    freezeDate(baseTs + 500);
+    fetchStub.reset();
+    expiredH();
+    await wait(40);
+    assert(sseFrames(res).filter((f) => f.subtype === 'account-expired').length === 1 && fetchStub.calls.length === 0,
+      '#47 冷却期内重复 session-expired 被抑制');
+
+    // 另一事件 model-sign-in-required 独立冷却，立即触发
+    signInH();
+    await wait(50);
+    const fSign = sseFrames(res).find((f) => f.subtype === 'account-sign-in');
+    assert(!!fSign && fSign.kind === 'error' && fSign.failure?.code === 'ACCOUNT_SIGN_IN_REQUIRED' && fSign.dedupeKey === 'error:account:sign-in-required',
+      '#47 model-sign-in-required 产出独立 error 帧');
+    assert(fetchStub.calls.length === 1, '#47 model-sign-in-required 触发 webhook');
+
+    // 冷却期过后（+1200ms >= 1000ms）允许再次告警
+    freezeDate(baseTs + 1200);
+    fetchStub.reset();
+    expiredH();
+    await wait(50);
+    assert(sseFrames(res).filter((f) => f.subtype === 'account-expired').length === 2 && fetchStub.calls.length === 1,
+      '#47 冷却期过后 session-expired 可再次告警');
+
+    // 关闭 accountAlerts → 静默
+    await putConfig(ctx, { accountAlerts: false });
+    freezeDate(baseTs + 5000);
+    fetchStub.reset();
+    expiredH();
+    signInH();
+    await wait(50);
+    assert(sseFrames(res).filter((f) => f.subtype === 'account-expired').length === 2, '#47 accountAlerts=false 抑制 session-expired');
+    assert(sseFrames(res).filter((f) => f.subtype === 'account-sign-in').length === 1, '#47 accountAlerts=false 抑制 model-sign-in-required');
+    assert(fetchStub.calls.length === 0, '#47 accountAlerts=false 不发 webhook');
+
+    disposer();
+  } finally { unfreezeDate(); }
+}
+
+// ---- 32. issue #48：定时任务识别（user/message source.kind=schedule）+ 静默时段穿透 ----
+{
+  // 白盒：frames.noteFor / makeFrame scheduled + webhook.send quietHours bypass
+  assert(frames.noteFor('done', { sessionTitle: '每日巡检', durationMs: 5000, scheduled: true }) === '[定时任务] 任务完成：「每日巡检」（耗时 5s）',
+    '#48 noteFor(scheduled=true) 加 [定时任务] 前缀');
+  const sf = frames.makeFrame({ kind: 'done', sessionId: 'SCH-0', sessionTitle: '每日巡检', scheduled: true });
+  assert(sf.scheduled === true && sf.note.startsWith('[定时任务] '), '#48 makeFrame 保留 scheduled=true 并为默认 note 加前缀');
+  assert(!('scheduled' in frames.makeFrame({ kind: 'done', sessionId: 'N', scheduled: false })), '#48 scheduled=false 不展开字段');
+
+  // 白盒：webhook.createWebhookSender().send() 静默时段穿透
+  const quietNow = new RealDate(2026, 0, 1, 23, 30, 0).getTime();
+  const quietCfg = { quietHours: { enabled: true, start: '23:00', end: '08:00' } };
+  const senderCalls = [];
+  const sender = webhook.createWebhookSender({
+    fetchImpl: async (url, opts) => { senderCalls.push({ url, opts }); return { ok: true, status: 200, text: async () => '' }; },
+    maxRetries: 0,
+  });
+  const rBlocked = await sender.send({ channel: 'generic', url: 'https://x.invalid/s' }, sf, { config: { ...quietCfg, scheduleBypassQuietHours: false }, now: quietNow });
+  assert(rBlocked.status === 'quiet' && senderCalls.length === 0, '#48 webhook.send: scheduleBypassQuietHours=false 静默时段拦截定时帧');
+  const rBypass = await sender.send({ channel: 'generic', url: 'https://x.invalid/s' }, sf, { config: { ...quietCfg, scheduleBypassQuietHours: true }, now: quietNow });
+  assert(rBypass.status === 'sent' && senderCalls.length === 1, '#48 webhook.send: scheduleBypassQuietHours=true 静默时段放行定时帧');
+  const rNormal = await sender.send({ channel: 'generic', url: 'https://x.invalid/s' }, { ...sf, scheduled: undefined }, { config: { ...quietCfg, scheduleBypassQuietHours: true }, now: quietNow });
+  assert(rNormal.status === 'quiet' && senderCalls.length === 1, '#48 webhook.send: 非定时帧在 scheduleBypassQuietHours=true 下仍被静默时段拦截');
+
+  // 黑盒：静默时段 23:30 端到端测试
+  freezeDate(quietNow);
+  try {
+    const { ctx, fetchStub, disposer } = setup({ dedupeMs: 10 });
+    fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+    await putConfig(ctx, {
+      quietHours: { enabled: true, start: '23:00', end: '08:00' },
+      scheduleBypassQuietHours: false,
+      webhooks: [{ name: 'sch', channel: 'generic', url: 'https://x.invalid/sch', secret: '', events: [], enabled: true }],
+    });
+    const { res, done } = openStream(ctx);
+    await done;
+
+    // 1) user/message(schedule) 先于 turn/start → scheduled=true + [定时任务]；bypass=false 时被静默拦截
+    const schSess = { id: 'SCH-1', header: {}, events: [{ type: 'session/title', data: { title: '每日巡检' } }] };
+    fireSessionEvent(ctx, { type: 'user/message', session: schSess, source: { kind: 'schedule' } });
+    fireSessionEvent(ctx, { type: 'turn/start', session: schSess });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: schSess });
+    await wait(60);
+    const f1 = sseFrames(res).find((f) => f.sessionId === 'SCH-1');
+    assert(!!f1 && f1.scheduled === true, '#48 user/message(schedule) → turn/start → turn/end 产出 scheduled=true');
+    assert(f1 && f1.note.startsWith('[定时任务] 任务完成：「每日巡检」'), '#48 定时任务 note 带 [定时任务] 前缀');
+    assert(fetchStub.calls.length === 0, '#48 静默时段 + scheduleBypassQuietHours=false 拦截定时任务 webhook');
+
+    // 2) 开启 scheduleBypassQuietHours=true → 定时任务穿透，普通任务仍被拦截
+    await putConfig(ctx, { scheduleBypassQuietHours: true });
+    fetchStub.reset();
+    const schSess2 = { id: 'SCH-2', header: {}, events: [{ type: 'session/title', data: { title: '夜间备份' } }] };
+    // 测试另一种顺序：turn/start 先到，再收到 user/message(schedule)
+    fireSessionEvent(ctx, { type: 'turn/start', session: schSess2 });
+    fireSessionEvent(ctx, { type: 'user/message', session: schSess2, source: { kind: 'schedule' } });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: schSess2 });
+    await wait(60);
+    assert(fetchStub.calls.length === 1, '#48 静默时段 + scheduleBypassQuietHours=true 放行定时任务 webhook');
+    assert(JSON.parse(fetchStub.calls[0].opts.body).scheduled === true, '#48 webhook 载荷携带 scheduled=true');
+
+    // 普通非定时任务在 scheduleBypassQuietHours=true 下仍被拦截
+    fetchStub.reset();
+    const normSess = { id: 'NORM-1', header: {} };
+    fireSessionEvent(ctx, { type: 'user/message', session: normSess, source: { kind: 'user' } });
+    fireSessionEvent(ctx, { type: 'turn/start', session: normSess });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: normSess });
+    await wait(60);
+    const fNorm = sseFrames(res).find((f) => f.sessionId === 'NORM-1');
+    assert(!!fNorm && !('scheduled' in fNorm), '#48 普通回合不含 scheduled 字段');
+    assert(fetchStub.calls.length === 0, '#48 普通任务在静默时段仍被拦截（不受 scheduleBypassQuietHours 影响）');
+
+    // 3) 兜底信号（agent/error、agent/status idle）同样透传 scheduled=true
+    fetchStub.reset();
+    const schErrSess = { id: 'SCH-ERR', header: {} };
+    fireSessionEvent(ctx, { type: 'user/message', session: schErrSess, source: { kind: 'schedule' } });
+    fireSessionEvent(ctx, { type: 'turn/start', session: schErrSess });
+    fireAgentEvent(ctx, 'agent/error', { agent: { id: 'SCH-ERR', session: schErrSess }, error: new Error('cron boom') });
+    await wait(60);
+    const fSchErr = sseFrames(res).find((f) => f.sessionId === 'SCH-ERR' && f.kind === 'error');
+    assert(!!fSchErr && fSchErr.scheduled === true && fSchErr.note.startsWith('[定时任务] '),
+      '#48 agent/error 透传 scheduled=true 与 [定时任务] 前缀');
+    assert(fetchStub.calls.length === 1, '#48 定时任务 agent/error 穿透静默时段发 webhook');
+
+    disposer();
+  } finally { unfreezeDate(); }
 }
 
 console.log(failed === 0

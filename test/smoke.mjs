@@ -593,7 +593,7 @@ const m1Wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const hostKindBody = hostFrames.match(/export const HOST_KINDS = new Set\(\[([^\]]+)\]/)?.[1] ?? '';
   const hostKinds = [...hostKindBody.matchAll(/'([^']+)'/g)].map((m) => m[1]);
   const sseKindsBlock = src.match(/const SSE_KINDS = \{([^}]+)\}/)?.[1] ?? '';
-  const sseKinds = [...sseKindsBlock.matchAll(/(\w+):\s*1/g)].map((m) => m[1]);
+  const sseKinds = [...sseKindsBlock.matchAll(/(?:['"]([^'"]+)['"]|(\w+)):\s*1/g)].map((m) => m[1] || m[2]);
   m1a(hostKinds.length > 0 && sseKinds.length > 0,
     `解析出 host ${hostKinds.length} 个 kind / client ${sseKinds.length} 个 SSE kind`);
   const missing = hostKinds.filter((k) => !sseKinds.includes(k));
@@ -644,7 +644,7 @@ const m1Wait = (ms) => new Promise((r) => setTimeout(r, ms));
   m1a(sseCall > 0, 'onSseFrame 内有 pushDebugFrame 调用点');
   m1a(sseCall < onSse.indexOf('if (!cfg.enabled) return;'),
     'pushDebugFrame 调用在 enabled 早退之前（enabled 关时也能观察到帧）');
-  m1a(sseCall < onSse.indexOf('if (quietHoursActive()) return;'),
+  m1a(sseCall < onSse.indexOf('quietHoursActive()'),
     'pushDebugFrame 调用在 quietHours 早退之前（静默期也能观察到帧）');
   m1a(sseCall < onSse.indexOf('SSE_KINDS, frame.kind)'),
     'pushDebugFrame 调用在 kind 闸门之前（kind 未登记时也能观察到帧）');
@@ -2529,6 +2529,404 @@ if (!m1Ready) {
         `Issue #43: baseURI=${baseURI} 时 settings-view.js 保持 /pharos/api/...`);
       appRoot.teardown();
     }
+  }
+
+  // ---- Batch 2: Issues #44, #45, #46 (Settings View Slots, Theme, Style/DOM Cleanup) ----
+  {
+    const viewSource = fs.readFileSync(new URL('../lib/settings-view.js', import.meta.url), 'utf8');
+    const createSettingsSandbox = ({ observerLog = [], initialStyleTags = [] } = {}) => {
+      const headChildren = [...initialStyleTags];
+      const makeDomEl = (tag) => {
+        const attrs = new Map();
+        const el = {
+          tagName: String(tag).toUpperCase(),
+          id: '',
+          textContent: '',
+          parentNode: null,
+          style: {},
+          setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'id') this.id = String(v); },
+          getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+          removeAttribute(k) { attrs.delete(k); },
+          remove() {
+            if (this.parentNode) this.parentNode.removeChild(this);
+          },
+        };
+        return el;
+      };
+      const head = {
+        children: headChildren,
+        appendChild(el) { el.parentNode = head; headChildren.push(el); return el; },
+        removeChild(el) {
+          const idx = headChildren.indexOf(el);
+          if (idx >= 0) headChildren.splice(idx, 1);
+          el.parentNode = null;
+          return el;
+        },
+      };
+      const doc = {
+        baseURI: 'http://127.0.0.1:3080/',
+        head,
+        body: { children: [] },
+        documentElement: { children: [] },
+        createElement: (tag) => makeDomEl(tag),
+        getElementById: (id) => headChildren.find((c) => c.id === id) ?? null,
+        querySelector: (sel) => {
+          if (sel.includes('pharos-settings-view')) {
+            return headChildren.find((c) => c.getAttribute?.('data-plugin-css') === 'pharos-settings-view') ?? null;
+          }
+          return null;
+        },
+        querySelectorAll: () => [],
+      };
+      class FakeMutationObserver {
+        constructor(cb) {
+          this.cb = cb;
+          this.disconnected = false;
+          this.observed = false;
+          observerLog.push(this);
+        }
+        observe() { this.observed = true; }
+        disconnect() { this.disconnected = true; }
+      }
+      // Minimal React mock supporting createElement + useState + useEffect
+      const mockReact = {
+        createElement(type, props, ...children) {
+          return { type, props: props || {}, children };
+        },
+        useState(init) {
+          const val = typeof init === 'function' ? init() : init;
+          return [val, () => {}];
+        },
+        useEffect() {},
+      };
+      const win = { document: doc, React: mockReact, URL, MutationObserver: FakeMutationObserver };
+      const ctx = vm.createContext({
+        window: win,
+        document: doc,
+        MutationObserver: FakeMutationObserver,
+        React: mockReact,
+        require: (id) => {
+          if (id === 'react') return mockReact;
+          throw new Error('unexpected require: ' + id);
+        },
+        module: { exports: {} },
+        exports: {},
+        URL,
+        console,
+        Object, Array, String, Number, Boolean, RegExp, Error, Math, Date, JSON, Promise,
+        setTimeout, clearTimeout,
+      });
+      vm.runInContext(viewSource, ctx);
+      return { ctx, win, doc, headChildren, exports: ctx.module.exports };
+    };
+
+    // Issue #44: Official settings.section.icon slot registers PharosNavIcon & skips MutationObserver
+    {
+      const observers = [];
+      const sb = createSettingsSandbox({ observerLog: observers });
+      const registered = [];
+      const disposedSlots = [];
+      const slots = {
+        inject(slotName, cb) {
+          if (slotName === 'settings.section' || slotName === 'settings.section.icon' || slotName === 'plugins.detail.section') {
+            cb();
+          }
+          return () => disposedSlots.push('inject:' + slotName);
+        },
+        register(opts, comp) {
+          registered.push({ opts, comp });
+          return () => disposedSlots.push('register:' + opts.name + ':' + opts.id);
+        },
+      };
+      const cleanupMount = sb.exports.mountSettingsSection({ get: (k) => (k === 'slots' ? slots : undefined) });
+      const iconEntry = registered.find((r) => r.opts.name === 'settings.section.icon');
+      m1a(!!iconEntry && iconEntry.opts.id === 'pharos-notifications' && iconEntry.opts.label === '消息通知',
+        'Issue #44: 注册官方 settings.section.icon 槽位（id=pharos-notifications, label=消息通知）');
+      m1a(observers.length === 0, 'Issue #44: 官方 icon 槽位可用时不启动 legacy MutationObserver');
+      const iconTree16 = iconEntry.comp({ size: 16, active: true });
+      const iconTree20 = iconEntry.comp({ size: 20, active: false });
+      const iconTreeDefault = iconEntry.comp();
+      m1a(iconTree16 && iconTree16.type === 'svg' && iconTree16.props.width === 16 && iconTree16.props.height === 16
+        && iconTree16.props['aria-hidden'] === 'true' && iconTree16.props.stroke === 'currentColor',
+        'Issue #44: PharosNavIcon({ size: 16, active: true }) 渲染灯塔 SVG');
+      m1a(iconTree20.props.width === 20 && iconTree20.props.height === 20 && iconTreeDefault.props.width === 16,
+        'Issue #44: PharosNavIcon 支持动态 size 与默认 16px');
+      m1a(iconTree16.children.length === 3 && iconTree16.children[0].type === 'circle'
+        && iconTree16.children[1].type === 'path' && iconTree16.children[2].type === 'path',
+        'Issue #44: PharosNavIcon 包含灯头 circle 与灯台/塔身双 path');
+      cleanupMount();
+      m1a(disposedSlots.includes('register:settings.section.icon:pharos-notifications'),
+        'Issue #44: cleanup() 释放 settings.section.icon 注册');
+    }
+
+    // Issue #44 fallback: Legacy MutationObserver starts ONLY when settings.section.icon is unavailable
+    {
+      const observers = [];
+      const sb = createSettingsSandbox({ observerLog: observers });
+      let lateIconCb = null;
+      const slots = {
+        inject(slotName, cb) {
+          if (slotName === 'settings.section') cb();
+          if (slotName === 'settings.section.icon') lateIconCb = cb; // 未声明 → 稍后或永不触发
+          return () => {};
+        },
+        register() { return () => {}; },
+      };
+      const cleanupMount = sb.exports.mountSettingsSection({ get: (k) => (k === 'slots' ? slots : undefined) });
+      m1a(observers.length === 1 && observers[0].observed && !observers[0].disconnected,
+        'Issue #44: 老宿主未声明 settings.section.icon 时自动回退 legacy MutationObserver');
+      // 若官方槽位随后异步到达，应立刻停止 legacy observer
+      lateIconCb();
+      m1a(observers[0].disconnected === true,
+        'Issue #44: settings.section.icon 异步就绪后立即 disconnect 遗留 MutationObserver');
+      cleanupMount();
+    }
+
+    // Issue #45: Style tag insertion + ref-counted cleanup + useTheme prop safety
+    {
+      const sb = createSettingsSandbox();
+      const registered = [];
+      const slots = {
+        inject(slotName, cb) {
+          if (slotName === 'settings.section' || slotName === 'settings.section.icon') cb();
+          return () => {};
+        },
+        register(opts, comp) { registered.push({ opts, comp }); return () => {}; },
+      };
+      const cleanup1 = sb.exports.mountSettingsSection({ get: (k) => (k === 'slots' ? slots : undefined) });
+      m1a(sb.doc.getElementById('dsh-pharos-settings-style') !== null && sb.headChildren.length === 1,
+        'Issue #45: mountSettingsSection 注入 <style id="dsh-pharos-settings-style">');
+      const cleanup2 = sb.exports.mountSettingsSection({ get: (k) => (k === 'slots' ? slots : undefined) });
+      m1a(sb.headChildren.length === 1, 'Issue #45: 重复挂载不重复插入 style 标签');
+      cleanup1();
+      m1a(sb.doc.getElementById('dsh-pharos-settings-style') !== null,
+        'Issue #45: 还有活跃挂载时首次 cleanup 不误删 style 标签');
+      cleanup2();
+      m1a(sb.doc.getElementById('dsh-pharos-settings-style') === null && sb.headChildren.length === 0,
+        'Issue #45: 最后一次 cleanup() 彻底移除 <style id="dsh-pharos-settings-style">');
+
+      const viewEntry = registered.find((r) => r.opts.name === 'settings.section');
+      const treeNoTheme = viewEntry.comp();
+      const treeDark = viewEntry.comp({ useTheme: (sel) => sel({ active: { colorScheme: 'dark' } }) });
+      const treeLight = viewEntry.comp({ useTheme: (sel) => sel({ active: { colorScheme: 'light' } }) });
+      const treeBadTheme = viewEntry.comp({ useTheme: () => { throw new Error('theme store unavailable'); } });
+      m1a(treeNoTheme && treeNoTheme.props['data-pharos-theme'] === undefined,
+        'Issue #45: PharosSettingsView 在无 props.useTheme 时正常渲染不抛错');
+      m1a(treeDark && treeDark.props['data-pharos-theme'] === 'dark'
+        && treeLight && treeLight.props['data-pharos-theme'] === 'light',
+        'Issue #45: PharosSettingsView 正确消费 props.useTheme 并写入 data-pharos-theme');
+      m1a(treeBadTheme && treeBadTheme.props['data-pharos-theme'] === undefined,
+        'Issue #45: props.useTheme 抛错时静默降级不崩');
+
+      // Issue #45 DOM cleanup: client teardownAll() removes #dsh-pharos-toast-box
+      localStorage.removeItem('dshPharos.config');
+      const rToast = m1Reload({ bag: { pageFocus: false } });
+      rToast.context.document.bodyChildren.length = 0;
+      const uiToast = m1Apply(rToast);
+      rToast.context.window.__dshPharos.test('done');
+      m1a(toastBoxOf(rToast) !== undefined, 'Issue #45: test() 挂载 #dsh-pharos-toast-box');
+      uiToast.teardown();
+      m1a(toastBoxOf(rToast) === undefined, 'Issue #45: teardownAll() 移除 #dsh-pharos-toast-box（零 DOM 残留）');
+    }
+
+    // Issue #46: plugins.detail.section health card
+    {
+      const sb = createSettingsSandbox();
+      const registered = [];
+      const slots = {
+        inject(slotName, cb) { cb(); return () => {}; },
+        register(opts, comp) { registered.push({ opts, comp }); return () => {}; },
+      };
+      const fakeDebug = {
+        permission: 'granted',
+        sse: 'open',
+        configSource: 'server',
+        desktopNativeNotifications: true,
+        framesReceived: 42,
+      };
+      const cleanupMount = sb.exports.mountSettingsSection(
+        { get: (k) => (k === 'slots' ? slots : undefined) },
+        { configApi: { debug: () => fakeDebug } },
+      );
+      const healthEntry = registered.find((r) => r.opts.name === 'plugins.detail.section');
+      m1a(!!healthEntry && healthEntry.opts.id === 'dsh-pharos-health' && healthEntry.opts.order === 50,
+        'Issue #46: 注册 plugins.detail.section（id=dsh-pharos-health, order=50）');
+      const bundleCard = healthEntry.comp({
+        subject: { kind: 'bundle', pkg: { name: 'dsh-pharos' } },
+        useTheme: (sel) => sel({ active: { colorScheme: 'dark' } }),
+      });
+      const rowCard = healthEntry.comp({ subject: { kind: 'row', pkg: { name: 'dsh-pharos' }, row: {} } });
+      const itemCard = healthEntry.comp({ subject: { kind: 'item', id: 'dsh-pharos' } });
+      const otherBundle = healthEntry.comp({ subject: { kind: 'bundle', pkg: { name: 'other-plugin' } } });
+      const otherItem = healthEntry.comp({ subject: { kind: 'item', id: 'other-plugin' } });
+      const emptySubject = healthEntry.comp({});
+      const jsonBundle = JSON.stringify(bundleCard);
+      m1a(bundleCard !== null && bundleCard.props.className === 'pharos-health-card'
+        && bundleCard.props['data-pharos-theme'] === 'dark',
+        'Issue #46: bundle subject (dsh-pharos) 渲染健康卡片并支持 useTheme');
+      m1a(jsonBundle.includes('Pharos 运行态健康检查') && jsonBundle.includes('granted')
+        && jsonBundle.includes('open') && jsonBundle.includes('server')
+        && jsonBundle.includes('已启用') && jsonBundle.includes('42'),
+        'Issue #46: 健康卡片包含权限/SSE/配置来源/Windows原生通道/帧数状态');
+      m1a(rowCard !== null && itemCard !== null,
+        'Issue #46: row 与 item subject (dsh-pharos) 均渲染非空健康卡片');
+      m1a(otherBundle === null && otherItem === null && emptySubject === null,
+        'Issue #46: 无关插件或空 subject 返回 null（不污染其它插件详情页）');
+      cleanupMount();
+
+      // 老宿主不支持 plugins.detail.section 时静默跳过、不抛错
+      let threwOldHost = false;
+      try {
+        const oldSlots = {
+          inject(slotName, cb) {
+            if (slotName === 'plugins.detail.section') throw new Error('unknown slot');
+            if (slotName === 'settings.section') cb();
+            return () => {};
+          },
+          register() { return () => {}; },
+        };
+        const cOld = sb.exports.mountSettingsSection({ get: (k) => (k === 'slots' ? oldSlots : undefined) });
+        cOld();
+      } catch { threwOldHost = true; }
+      m1a(!threwOldHost, 'Issue #46: 老宿主未声明 plugins.detail.section 时静默跳过零报错');
+    }
+  }
+
+  // ---- Issue #38: needs-you SSE 帧去重与兜底 ----
+  {
+    // ① statusStore 已挂载时，SSE needs-you 帧只入 debug 队列、不重复弹本地通知
+    localStorage.removeItem('dshPharos.config');
+    const r1 = m1Reload({ bag: { pageFocus: false } });
+    global.EventSource.instances.length = 0;
+    const ui1 = m1Apply(r1);
+    const es1 = r1.ES.instances.at(-1);
+    ui1.status.set('B', { running: true, pendingInteraction: { kind: 'approval', key: 'k-38-1', toolName: 'bash', reason: 'confirm' }, completionUnread: false });
+    ui1.tick();
+    m1a(r1.bag.notifications.filter((n) => n.title === '需要你操作').length === 1,
+      'Issue #38: 浏览器 statusStore 先触发一次 attention');
+    es1.dispatch(m1Frame('needs-you', 'B', 'bash · confirm', { dedupeKey: 'needs-you:B:k-38-1' }), 'pharos');
+    await m1Wait(40);
+    m1a(r1.bag.notifications.filter((n) => n.title === '需要你操作').length === 1,
+      'Issue #38: statusStore 已挂载时 SSE needs-you 不双弹通知');
+    m1a(r1.context.window.__dshPharos.debug().recentFrames.some((f) => f.kind === 'needs-you'),
+      'Issue #38: SSE needs-you 帧仍记录在 debug().recentFrames 中');
+    ui1.teardown();
+
+    // ② 无 statusStore / pendingInteractions（attachedKind === 'none'）时，SSE needs-you 作为兜底投递 attention
+    localStorage.removeItem('dshPharos.config');
+    const r2 = m1Reload({ bag: { pageFocus: false } });
+    global.EventSource.instances.length = 0;
+    const rows2 = { B: { id: 'B', displayTitle: '会话B' } };
+    const sessions2 = { list: { getSnapshot: () => ({ byId: rows2, ids: ['B'], phase: 'ready' }) } };
+    const uiSessionEmpty = { current: { value: { key: 'A' } } };
+    const disposers2 = [];
+    r2.bundle.apply({
+      get: (s) => (s === 'sessions' ? sessions2 : (s === 'uiSession' ? uiSessionEmpty : undefined)),
+      sessions: sessions2,
+      uiSession: uiSessionEmpty,
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers2.push(d); },
+    });
+    const es2 = r2.ES.instances.at(-1);
+    es2.dispatch(m1Frame('needs-you', 'B', '需要审批命令', { dedupeKey: 'needs-you:B:fallback-1' }), 'pharos');
+    await m1Wait(40);
+    const attnFallback = r2.bag.notifications.filter((n) => n.title === '需要你操作');
+    m1a(attnFallback.length === 1 && attnFallback[0].body.includes('需要审批命令'),
+      'Issue #38: 浏览器 statusStore 不可用时，SSE needs-you 兜底投递 attention 通知');
+    for (const d of disposers2.splice(0).reverse()) d();
+  }
+
+  // ---- Issue #32: minTurnDurationMs 碎轮静默 ----
+  {
+    localStorage.removeItem('dshPharos.config');
+    const r = m1Reload({ bag: { pageFocus: false } });
+    global.EventSource.instances.length = 0;
+    const ui = m1Apply(r, {
+      extraRows: {
+        SHORT1: { id: 'SHORT1', displayTitle: '短轮会话' },
+        LONG1: { id: 'LONG1', displayTitle: '长轮会话' },
+      },
+    });
+    const api = r.context.window.__dshPharos;
+    const es = r.ES.instances.at(-1);
+    m1a(api.config().minTurnDurationMs === 0, 'Issue #32: minTurnDurationMs 默认 0（关闭）');
+    api.setConfig({ minTurnDurationMs: 5000, minIntervalMs: 0 });
+
+    // 短轮 done（1200ms < 5000ms）被抑制
+    es.dispatch(m1Frame('done', 'SHORT1', '快完成', { durationMs: 1200, dedupeKey: 'done:short-1' }), 'pharos');
+    await m1Wait(30);
+    m1a(r.bag.notifications.length === 0, 'Issue #32: minTurnDurationMs=5000 抑制 durationMs=1200 的短轮 done');
+    m1a(api.debug().recentNotifications.at(-1)?.reason === 'short-turn',
+      'Issue #32: 短轮抑制在 recentNotifications 中记录 reason=short-turn');
+
+    // 长轮 done（8000ms >= 5000ms）正常放行
+    es.dispatch(m1Frame('done', 'LONG1', '耗时任务完成', { durationMs: 8000, dedupeKey: 'done:long-1' }), 'pharos');
+    await m1Wait(30);
+    m1a(r.bag.notifications.filter((n) => n.title === '任务已完成').length === 1,
+      'Issue #32: minTurnDurationMs=5000 放行 durationMs=8000 的长轮 done');
+
+    // error 与 needs-you 永不受 minTurnDurationMs 影响
+    es.dispatch(m1Frame('error', 'SHORT1', '瞬间报错', { durationMs: 300, dedupeKey: 'error:short-1' }), 'pharos');
+    await m1Wait(30);
+    m1a(r.bag.notifications.filter((n) => n.title === '运行出错').length === 1,
+      'Issue #32: error 事件不受 minTurnDurationMs 抑制');
+    ui.status.set('SHORT1', { running: true, pendingInteraction: { kind: 'approval', key: 'k-32-attn', toolName: 'bash' }, completionUnread: false });
+    ui.tick();
+    m1a(r.bag.notifications.filter((n) => n.title === '需要你操作').length === 1,
+      'Issue #32: needs-you 事件不受 minTurnDurationMs 抑制');
+    ui.teardown();
+  }
+
+  // ---- Issue #47 & #48: accountAlerts 默认值 + scheduleBypassQuietHours 穿透安静时段 ----
+  {
+    const frozenNight = class FDate extends Date {
+      constructor(...a) { super(...(a.length ? a : [new Date(2026, 0, 1, 23, 30, 0).getTime()])); }
+      static now() { return new Date(2026, 0, 1, 23, 30, 0).getTime(); }
+    };
+    localStorage.removeItem('dshPharos.config');
+    const r = m1Reload({ DateCtor: frozenNight, bag: { pageFocus: false } });
+    global.EventSource.instances.length = 0;
+    const ui = m1Apply(r, { extraRows: { CRON1: { id: 'CRON1', displayTitle: '定时任务会话' } } });
+    const api = r.context.window.__dshPharos;
+    const es = r.ES.instances.at(-1);
+
+    m1a(api.config().accountAlerts === true, 'Issue #47: accountAlerts 默认为 true');
+    m1a(api.config().scheduleBypassQuietHours === false, 'Issue #48: scheduleBypassQuietHours 默认为 false');
+    m1a(codeOnly.includes('账号 / 登录态失效告警（DeepSeek 账号过期或需重登时提醒）'),
+      'Issue #47: 设置页包含 accountAlerts 开关');
+    m1a(codeOnly.includes('自动化定时任务穿透安静时段'),
+      'Issue #48: 设置页包含 scheduleBypassQuietHours 开关');
+    m1a(codeOnly.includes('碎轮静默（毫秒）'),
+      'Issue #32: 设置页包含 minTurnDurationMs 输入项');
+
+    api.setConfig({
+      quietHours: { enabled: true, start: '23:00', end: '08:00' },
+      scheduleBypassQuietHours: false,
+      doneNotifyMode: 'always',
+      minIntervalMs: 0,
+    });
+    // scheduleBypassQuietHours=false：安静时段内 scheduled 帧仍被抑制
+    es.dispatch(m1Frame('done', 'CRON1', '凌晨定时巡检完成', { scheduled: true, dedupeKey: 'cron-1' }), 'pharos');
+    await m1Wait(30);
+    m1a(r.bag.notifications.length === 0,
+      'Issue #48: 安静时段 + scheduleBypassQuietHours=false 时 scheduled=true 帧被抑制');
+
+    // scheduleBypassQuietHours=true：安静时段内 scheduled=true 穿透提醒，普通帧仍静默
+    api.setConfig({ scheduleBypassQuietHours: true });
+    es.dispatch(m1Frame('done', 'CRON1', '普通夜间对话', { scheduled: false, dedupeKey: 'non-cron-1' }), 'pharos');
+    await m1Wait(30);
+    m1a(r.bag.notifications.length === 0,
+      'Issue #48: scheduleBypassQuietHours=true 时普通非定时帧仍遵守安静时段');
+
+    es.dispatch(m1Frame('done', 'CRON1', '定时任务完成', { scheduled: true, dedupeKey: 'cron-2' }), 'pharos');
+    await m1Wait(30);
+    m1a(r.bag.notifications.filter((n) => n.title === '任务已完成').length === 1,
+      'Issue #48: 安静时段 + scheduleBypassQuietHours=true 时 scheduled=true done 帧穿透投递');
+
+    es.dispatch(m1Frame('error', 'CRON1', '定时任务失败', { scheduled: true, dedupeKey: 'cron-err-1' }), 'pharos');
+    await m1Wait(30);
+    m1a(r.bag.notifications.filter((n) => n.title === '运行出错').length === 1,
+      'Issue #48: 安静时段 + scheduleBypassQuietHours=true 时 scheduled=true error 帧穿透投递');
+    ui.teardown();
   }
 }
 
