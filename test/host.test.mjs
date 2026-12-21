@@ -2369,6 +2369,84 @@ if (!stats) {
   } finally { unfreezeDate(); }
 }
 
+// ---- 33. issue #54：agent/request-error 是 2 参 waterfall，必须放行 next() ----
+{
+  const mkPayload = (code, extra = {}) => ({
+    agent: { id: 'S-54', session: { id: 'S-54', header: {} } },
+    turn: { id: 't' }, step: 0, provider: 'pi-ai',
+    failure: { code, message: 'req err' }, retryPolicy: {}, signal: new AbortController().signal, ...extra,
+  });
+  const mk = async () => {
+    const c = setup({ dedupeMs: 20 });
+    c.fetchStub.setImpl(async () => c.fetchStub.okJson({ ok: true }));
+    await putConfig(c.ctx, {
+      webhooks: [{ name: 'w54', channel: 'generic', url: 'https://x.invalid/w54', secret: '', events: ['error', 'limit'], enabled: true }],
+    });
+    const { res, done } = openStream(c.ctx);
+    await done;
+    c.fetchStub.reset();
+    return { ...c, res, h: c.ctx.handlers.get('agent/request-error') };
+  };
+
+  // (a) IMAGE_OFFLOAD_REQUIRED + next 返回 retry：放行、返回 retry、无帧无 webhook
+  {
+    const { h, res, fetchStub, disposer } = await mk();
+    let nextCalls = 0;
+    const out = await h(mkPayload('IMAGE_OFFLOAD_REQUIRED'), () => { nextCalls++; return Promise.resolve({ kind: 'retry' }); });
+    await wait(50);
+    assert(nextCalls === 1, '#54 IMAGE_OFFLOAD_REQUIRED：next() 被调用 1 次');
+    assert(out?.kind === 'retry', '#54 返回官方恢复链的 {kind:retry}（不 veto）');
+    assert(sseFrames(res).length === 0 && fetchStub.calls.length === 0, '#54 自动恢复（retry）时不发帧不推 webhook');
+    disposer();
+  }
+  // (b) 429 + retry：同样静默
+  {
+    const { h, res, fetchStub, disposer } = await mk();
+    const out = await h(mkPayload('429 rate_limit'), () => Promise.resolve({ kind: 'retry' }));
+    await wait(50);
+    assert(out?.kind === 'retry' && sseFrames(res).length === 0 && fetchStub.calls.length === 0, '#54 429 被自动重试时不通知');
+    disposer();
+  }
+  // (c) next 返回 undefined：照常通知并返回 undefined
+  {
+    const { h, res, fetchStub, disposer } = await mk();
+    const out = await h(mkPayload('auth_error'), () => Promise.resolve(undefined));
+    await wait(50);
+    const f = sseFrames(res)[0];
+    assert(out === undefined && f && f.kind === 'error' && fetchStub.calls.length === 1, '#54 未恢复的非 limit 错误 → error 帧 + webhook，返回 undefined');
+    disposer();
+  }
+  {
+    const { h, res, fetchStub, disposer } = await mk();
+    const out = await h(mkPayload('rate_limit'), () => undefined);
+    await wait(50);
+    const f = sseFrames(res)[0];
+    assert(out === undefined && f && f.kind === 'limit' && fetchStub.calls.length === 1, '#54 未恢复的限额错误 → limit 帧 + webhook（同步 next 亦可）');
+    disposer();
+  }
+  // (d) next 拒绝：不吞错
+  {
+    const { h, res, disposer } = await mk();
+    const boom = new Error('chain boom');
+    let caught;
+    try { await h(mkPayload('auth_error'), () => Promise.reject(boom)); } catch (e) { caught = e; }
+    await wait(30);
+    assert(caught === boom, '#54 next() 拒绝向上传播，不被吞');
+    assert(sseFrames(res).length === 0, '#54 next() 拒绝时不发通知');
+    disposer();
+  }
+  // (e) 3 参兼容 (payload, meta, next)
+  {
+    const { h, res, disposer } = await mk();
+    let nextCalls = 0;
+    const out = await h(mkPayload('auth_error'), { session: { id: 'S-54-META', header: {} } }, () => { nextCalls++; return Promise.resolve(undefined); });
+    await wait(50);
+    assert(nextCalls === 1 && out === undefined, '#54 3 参形态下 next 同样被调用');
+    assert(sseFrames(res).length === 1, '#54 3 参形态仍正常通知');
+    disposer();
+  }
+}
+
 console.log(failed === 0
   ? `\nhost.test: 全部断言通过（${passed} 项）`
   : `\nhost.test: ${failed} 项失败 / ${passed} 项通过`);
