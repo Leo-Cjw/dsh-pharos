@@ -2989,16 +2989,54 @@ if (!stats) {
     && calls[0].args[calls[0].args.length - 1] === 'hello $(rm)',
   '#61 macOS osascript 通过 argv 传入 title/body 且无 shell');
 
-  // linux notify-send -- + urgency
+  // linux notify-send -- + urgency（需桌面会话环境变量与可执行 notify-send）
   calls.length = 0;
-  const linux = hnMod.createHostNotifier({ platform: 'linux', launch: makeLaunch() });
-  assert(linux.supported === true, '#61 linux 支持 hostNotify');
+  const linux = hnMod.createHostNotifier({ platform: 'linux', launch: makeLaunch(), env: { DISPLAY: ':0' }, hasBinary: () => true });
+  assert(linux.supported === true, '#61 linux（有桌面环境与 notify-send）支持 hostNotify');
   const linuxRes = await linux.notify({ kind: 'error', sessionTitle: 'S1', note: '--bad-flag' });
   assert(linuxRes.ok === true && calls[0].cmd === 'notify-send'
     && calls[0].args.includes('--urgency=critical')
     && calls[0].args[calls[0].args.length - 3] === '--'
     && calls[0].args[calls[0].args.length - 1] === '--bad-flag',
   '#61 Linux notify-send 使用 -- 分隔并对 error/urgent 标记 critical');
+
+  const linuxHeadless = hnMod.createHostNotifier({ platform: 'linux', launch: makeLaunch(), env: {}, hasBinary: () => true });
+  assert(linuxHeadless.supported === false, '#61 linux headless（无 DISPLAY/WAYLAND_DISPLAY/DBUS）hostNotify.supported=false');
+  const linuxNoBin = hnMod.createHostNotifier({ platform: 'linux', launch: makeLaunch(), env: { DISPLAY: ':0' }, hasBinary: () => false });
+  assert(linuxNoBin.supported === false, '#61 linux 缺 notify-send 时 hostNotify.supported=false');
+
+  // generic webhook 隐私保护：默认剥离 desktopSuppressed、cwd、branch
+  const sampleFrame = { id: 'f1', kind: 'done', sessionId: 's1', cwd: '/secret/path', branch: 'private-branch', desktopSuppressed: true };
+  const genDefault = webhook.buildWebhookRequest({ channel: 'generic', url: 'https://g.invalid/h', template: '' }, sampleFrame);
+  assert(!('desktopSuppressed' in genDefault.body) && !('cwd' in genDefault.body) && !('branch' in genDefault.body),
+    '#60 generic webhook 默认剥离 desktopSuppressed / cwd / branch');
+  const genTpl = webhook.buildWebhookRequest({ channel: 'generic', url: 'https://g.invalid/h', template: '{workspace}:{branch}' }, sampleFrame);
+  assert(genTpl.body.cwd === '/secret/path' && genTpl.body.branch === 'private-branch' && !('desktopSuppressed' in genTpl.body),
+    '#60 generic webhook 模板引用位置变量时保留 cwd / branch（仍剥离 desktopSuppressed）');
+  const genOptIn = webhook.buildWebhookRequest({ channel: 'generic', url: 'https://g.invalid/h', includeLocation: true }, sampleFrame);
+  assert(genOptIn.body.cwd === '/secret/path' && genOptIn.body.branch === 'private-branch' && !('desktopSuppressed' in genOptIn.body),
+    '#60 generic webhook includeLocation=true 时保留 cwd / branch');
+
+  // watchdog 真实运行时载荷形态（tool/call {name, input} 与 compaction/applied）
+  {
+    const watchdogMod = await importFresh('lib/host/watchdog.js');
+    const rtAlerts = [];
+    const rtWd = watchdogMod.createWatchdog({
+      getConfig: () => ({ watchdog: { enabled: true, stallMs: 0, toolLoopThreshold: 2, compactionLoopThreshold: 2, compactionWindowMs: 60000, cooldownMs: 0 } }),
+      onAlert: (a) => rtAlerts.push(a),
+      checkIntervalMs: 0,
+    });
+    const rs = { id: 'WD-RT', header: {} };
+    rtWd.onSessionEvent(rs, { type: 'turn/start' });
+    rtWd.onSessionEvent(rs, { type: 'tool/call', data: { name: 'Bash', input: { command: 'ls' } } });
+    rtWd.onSessionEvent(rs, { type: 'tool/call', data: { name: 'Bash', input: { command: 'ls' } } });
+    rtWd.onSessionEvent(rs, { type: 'compaction/applied' });
+    rtWd.onSessionEvent(rs, { type: 'compaction/applied' });
+    assert(rtAlerts.some((a) => a.subtype === 'tool-loop' && a.toolName === 'Bash')
+      && rtAlerts.some((a) => a.subtype === 'compaction-loop'),
+    '#59 watchdog 兼容真实 { name, input } tool/call 与 compaction/applied 载荷');
+    rtWd.dispose();
+  }
 
   // win32 不支持
   const win = hnMod.createHostNotifier({ platform: 'win32', launch: makeLaunch() });

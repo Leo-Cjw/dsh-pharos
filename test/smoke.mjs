@@ -3055,11 +3055,47 @@ if (!m1Ready) {
       && codeOnly.includes('macOS osascript') && codeOnly.includes('Linux notify-send'),
     'Issue #61: 设置页包含 hostNotify 开关与平台状态徽标');
     m1a(codeOnly.includes('"data-pharos-section": "watchdog"') && codeOnly.includes('watchdog.stallMs')
-      && codeOnly.includes('watchdog.toolLoopThreshold') && codeOnly.includes('watchdog.compactionLoopThreshold'),
-    'Issue #59: 设置页包含 Watchdog 配置卡片');
+      && codeOnly.includes('watchdog.toolLoopThreshold') && codeOnly.includes('watchdog.compactionLoopThreshold')
+      && codeOnly.includes('watchdog.compactionWindowMs'),
+    'Issue #59: 设置页包含 Watchdog 配置卡片（含 compactionWindowMs）');
     m1a(codeOnly.includes('"data-pharos-section": "eventToggles"') && codeOnly.includes('"data-pharos-section": "routingRules"')
       && codeOnly.includes('data-pharos-add-rule') && codeOnly.includes('{cwd}{branch}{workspace}'),
     'Issue #60: 设置页包含事件总开关、路由规则编辑器与新模板变量提示');
+
+    // PR #62 review: 本地 statusStore 边沿（done / attention）与 reAlert 也必须遵守 routingRules 与 eventToggles
+    const rRt = m1Reload({ bag: { pageFocus: false } });
+    global.EventSource.instances.length = 0;
+    const uiRt = m1Apply(rRt, { extraRows: { MUTE_LOCAL: { id: 'MUTE_LOCAL', displayTitle: '本地静音会话', cwd: '/work/sandbox-app' } } });
+    const apiRt = rRt.context.window.__dshPharos;
+    apiRt.setConfig({
+      doneNotifyMode: 'always',
+      minIntervalMs: 0,
+      reAlertMs: 40,
+      eventToggles: {},
+      routingRules: [{ id: 'mute-sb', enabled: true, cwdPattern: 'sandbox-app', action: 'mute' }],
+    });
+    uiRt.status.set('MUTE_LOCAL', { running: true, completionUnread: false, pendingInteraction: null });
+    uiRt.tick();
+    uiRt.status.set('MUTE_LOCAL', { running: false, completionUnread: true, pendingInteraction: null });
+    uiRt.tick();
+    uiRt.status.set('MUTE_LOCAL', { running: true, completionUnread: false, pendingInteraction: { key: 'p1', kind: 'approval' } });
+    uiRt.tick();
+    await m1Wait(70);
+    m1a(rRt.bag.notifications.length === 0,
+      'PR #62: 本地 statusStore done 与 attention 边沿同样被 mute 路由规则屏蔽');
+
+    // reAlert 触发前关闭 eventToggles["needs-you"] 时不得再次提醒
+    apiRt.setConfig({ routingRules: [], eventToggles: {}, reAlertMs: 60 });
+    uiRt.status.set('MUTE_LOCAL', { running: true, completionUnread: false, pendingInteraction: { key: 'p2', kind: 'approval' } });
+    uiRt.tick();
+    await m1Wait(15);
+    const afterFirst = rRt.bag.notifications.length;
+    m1a(afterFirst === 1, 'PR #62: 取消路由静音后首次 attention 正常弹出');
+    apiRt.setConfig({ eventToggles: { 'needs-you': false } });
+    await m1Wait(80);
+    m1a(rRt.bag.notifications.length === afterFirst,
+      'PR #62: reAlert 回调触发时重查 eventToggles，已关闭则不再补发');
+    uiRt.teardown();
   }
 }
 
