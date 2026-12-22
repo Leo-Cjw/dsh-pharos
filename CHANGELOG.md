@@ -2,6 +2,48 @@
 
 本文件记录 dsh-pharos 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.7.0] — 2026-12-22
+
+minor 里程碑版：汇总 v0.6.5 之后落地的四批改动（PR #57、#58、#62、#63）—— DSH 0.3.0 适配、看门狗告警、工作区/关键词路由、macOS/Linux 原生通知、Bark/ntfy/Telegram Webhook、子代理分级过滤、IM 去重以及 17 项 UX 与工程债清理。
+
+### DSH 0.3.0 适配
+
+- `lib/host/stats.js` 的 `readProjectionSnapshot` 优先调用 `getProjections()`，缺失时回退 `snapshot()`（兼容 DSH 0.3.0 投影 API 演进）。
+- `user-questions/request` 识别 CUA `intent.kind === 'approval'` 与 `timeout.id`，输出「限时审批」文案并使用 `timeout.id` 作为去重键。
+
+### 新增
+
+- **看门狗告警**（#59）：新增 `lib/host/watchdog.js`（只提醒、不终止任务，默认关闭），支持检测任务停滞（`stall`，等待审批/提问时自动暂停计时）、工具连续同参循环（`tool-loop`）、窗口内压缩循环（`compaction-loop`），按 `(session, subtype)` 冷却。客户端支持 `watchdog` 文案、中音警示音与琥珀色 Toast；设置页新增 Watchdog 配置卡（含 `compactionWindowMs`）。
+- **工作区 / 关键词路由、全局事件开关与模板变量**（#60）：
+  - 新增 `lib/host/workspace.js` 提取会话 `cwd` 并直读 `.git/HEAD`（支持 worktree `.git` 文件与 detached HEAD，零子进程）。
+  - 新增 `lib/host/routing.js` 支持 `eventToggles` 全局每类事件开关与有序 `routingRules`（`cwdPattern` / `keyword` / `events` / `action` / `webhookIds`），覆盖 Host 与浏览器本地 `statusStore` 边沿及 `reAlert`。
+  - Webhook 模板新增 `{cwd}` / `{branch}` / `{workspace}` 与 `watchdog` 优先级/标签；`generic` 载荷无条件剥离内部 `desktopSuppressed`，默认剔除 `cwd`/`branch`（仅模板引用或 `includeLocation: true` 时保留）。
+- **macOS / Linux 主机原生通知 `hostNotify`**（#61）：新增 `lib/host/host-notify.js`，macOS 经 `osascript`（`argv` 传参防注入）、Linux 经 `notify-send`（`--` 分隔，探测桌面会话环境变量与 `PATH` 可执行性），遵守免打扰、子代理过滤与路由规则。`GET /pharos/api/config` 暴露 `hostNotifySupported` 与 `hostPlatform`。
+- **子代理分级过滤**（#49）：`subagentFilterMode` 三档（`all` / `done-only` / `none`），与旧 `skipSubagents` 双向兼容。
+- **IM 托管会话 Webhook 去重**（#50）：`skipImManagedWebhooks`（默认关闭）识别 `im/session/created`、`im/session/reset`、`source.kind === 'im'` 及 `ctx.im.sessions`，跳过 Webhook 外发但不影响本地桌面提醒。
+- **新增 Webhook 渠道**（#51）：支持 Bark（iOS）、ntfy（纯文本正文 + RFC 2047 标题编码）、Telegram Bot（`chatId` + HTML 转义 + 自动拼接 `/bot<secret>/sendMessage`）。
+
+### 修复与工程债清理
+
+- **设置页 UX 与可靠性**（#3、#15、#16、#18、#20、#26–#29、#33）：
+  - 顶栏新增保存态胶囊、PUT 失败提示与「重试保存」，初载窗口期改动重排 `scheduleSave`。
+  - 「恢复默认」增加二次确认与「撤销重置」；`draftRows` 保留既有 `_key` 并展示事件摘要。
+  - 新增通知权限状态与请求按钮、`workflow*` 标注「需重启 DSH 生效」、按平台门控 Windows 文案。
+  - 新增 `GET /pharos/api/webhooks/failures` 并在设置页展示最近失败记录（`GET /webhooks` 仍保持返回数组）。
+  - `usageTokensOf` 优先使用 `totalTokens` 并计入 `reasoningTokens`；异步 `ctx.inject(['webServer'])` 增加 `disposed` 竞态守卫；`quietHoursActive` 严格校验时间；通知正文去重；`nativeDeliveryChain` 增加结构性 `.catch` 兜底。
+- **工程与契约债**（#6、#14、#17、#21、#24、#25、#36）：
+  - `apply → teardown → apply` 引入每轮自增 `lifecycleGeneration` 与轮换 `workflowTagPrefix`（`clientId`），避免旧周期在途投递复活或旧 `DELETE` 误删新通知。
+  - 基于 Web Locks + `localStorage`（`dshPharos.sseSeen`）实现跨标签 SSE 去重：延迟到确认本标签真正投递后再占位，避免默认 `hidden` 模式漏提醒；`withCrossTabLock` 区分锁失败与回调抛错，不重放有副作用的回调。
+  - `tools/sync-settings-view.mjs` 导出纯函数 `renderClientWithSettingsView()` 并在 `test/smoke.mjs` 守护双向同步；补齐 `client.js` 顶层 `DEFAULT_CONFIG` 缺失的 `workflowEvents` / `workflowLog`，与 `store.DEFAULT_CONFIG` key 集合完全对齐。
+  - `renderTemplate` 改为单趟正则替换，避免 `$` 转义与 `{note}` 二次展开。
+  - 删除零引用死代码与 `agentContextOf` 恒假分支；兜底事件无归属时统一收敛（`agent/status idle` 与 `agent/turn-stopping` 静默，`agent/error` / `agent/request-error` 用递增 `dedupeKey`），同步 `docs/contract-m1.md`。
+  - `README.md` 相对 `assets/` 与 `docs/` 链接改为 GitHub 绝对 URL；修正 v0.6.4 Windows 测试断言口径（193 行 → 84 项断言，其中 11 项仅在 Windows 执行）。
+
+### 验证
+
+- `npm test`：smoke v0.3 10 条通知 / M1 **460 项** + host **660 项** + Windows 原生通道套件，本地 `TZ=UTC` 与 `TZ=Asia/Shanghai` 通过；`sync-settings-view.mjs` 幂等检查通过。
+- **未验证**：未在真实 DSH 0.3.0 桌面端 UI 手工验证新设置卡片、确认弹窗、权限申请、失败提示与多标签页去重；未在真实 macOS（`osascript`）与 Linux（`notify-send`）桌面环境做端到端弹窗测试；未连接真实 Bark / ntfy / Telegram / `dsh-im` 网关。
+
 ## [0.6.5] — 2026-12-21
 
 patch 版：紧急修复 [#54](https://github.com/Leo-Cjw/dsh-pharos/issues/54)（插件会让 DSH 的图片 offload / 重试 / 压缩失效），并汇总 v0.6.4 之后适配 DSH v0.2.3 与新增的能力。
