@@ -85,9 +85,9 @@ const DEFAULT_CONFIG = {
 
 - **host 订阅**（lib/host/frames.js + 组装处）：
   - `ctx.on('session/event', (session, event) => …)`：`turn/end` → 依 `event.data.reason.kind` 定类（映射表见下）；`assistant/message` 累积 usage 四桶；`turn/start` 起表计时。子代理判定：session/event 的 session 是否为子代理会话（header.origin==='subagent' || delegationDepth>0，照 my-notify isTopLevelAgent 语义；取不到就 'root'）。
-  - `ctx.on('agent/error', ({turn, step, error}) => …)` → error（reason.kind 缺失时的兜底）。
-  - `ctx.on('agent/turn-stopping', …)` → interrupted（兜底）。**它比 turn/end 先到**（循环内 `await dispatch.serial`，turn/end 在 finally 里 append）→ 先占去重位，故该帧按 turn/end 同口径补算 cacheHitRate/tps，否则停止提醒缺统计。归属不到会话时静默（**防御分支**：所有 agent/* 载荷都被 `agentEvents()` 的 `fused()` 注入 `agent`，而 `Agent` 带 `session`/`id`，正常运行恒可归属）。
-  - `ctx.on('agent/request-error', ({failure}) => …)` → limit/error（兜底；failure.code 含 limit/rate/429/配额语义→limit，否则 error）。
+  - `ctx.on('agent/error', ({turn, step, error}) => …)` → error（reason.kind 缺失时的兜底）。无会话归属时仍产帧（`sessionId: 'unknown'`）并使用递增序号 `dedupeKey: error:unknown:<seq>`，避免不同会话的错误互相吞掉（issue #25 / #36）。
+  - `ctx.on('agent/turn-stopping', …)` → interrupted（兜底）。**它比 turn/end 先到**（循环内 `await dispatch.serial`，turn/end 在 finally 里 append）→ 先占去重位，故该帧按 turn/end 同口径补算 cacheHitRate/tps，否则停止提醒缺统计。归属不到会话时静默（**防御分支**：所有 agent/* 载荷都被 `agentEvents()` 的 `fused()` 注入 `agent`，而 `Agent` 带 `session`/`id`，正常运行恒可归属）。`agent/status idle` 归属不到会话时同理静默（issue #36）。
+  - `ctx.on('agent/request-error', ({failure}) => …)` → limit/error（兜底；failure.code 含 limit/rate/429/配额语义→limit，否则 error）。无会话归属时同样用 `sessionId: 'unknown'` + 递增序号 `dedupeKey`（issue #25 / #36）。
   - `ctx.jobs.events.subscribe({owners:'scope'}, …)`（jobEvents=true 时）：settled 且 `event.awaited!==true` 且 cause!=='teardown' 且 status==='failed'→error、'killed'→interrupted。
   - **reason.kind→kind 映射**：completed→done、error→error、**aborted→interrupted**、interrupted→interrupted、blocked→limit（阻塞语义贴近上限/配额，正文说明）、max-tokens→limit、未知→不产出帧（静默；下落 agent/error 兜底）。
     - aborted 归 interrupted 而非 error（与 turn-notify 的 aborted→error 不同）：用户按「停止」不是故障，且**同一次中断**还会触发 `agent/turn-stopping`（也产 interrupted）——两者归一后去重键一致（`interrupted:sid`），用户只收到一条提醒（issue #11）。真正的运行故障仍走 error。
@@ -95,7 +95,7 @@ const DEFAULT_CONFIG = {
 - **host 产出**：帧总线（作用域内去重窗 3000ms，key=dedupeKey）→ SSE 广播 + webhook（quietHours 生效期不发 webhook；按 webhook.events 过滤；skipSubagents 时 agentType==='subagent' 帧不发 webhook）。
 - **浏览器消费**：
   - v0.3 引擎（uiSession.sessionStatus + sessions）原样保留，产出 needs-you（本会话级）与 done（本地计时补丁）。
-  - SSE 帧进同一策略层：去重（帧级 2s 窗口 + Web Locks 跨标签）、quiet hours、子代理过滤（skipSubagents 且 agentType==='subagent' → 丢弃）、渠道路由。
+  - SSE 帧进同一策略层：去重（帧级 2s 窗口 + Web Locks + `localStorage` `dshPharos.sseSeen` 跨标签去重，issue #17）、quiet hours、子代理过滤（skipSubagents 且 agentType==='subagent' → 丢弃）、渠道路由。
   - 渠道：system-notification / chime（done 双音上行、attention 三音下行、error 重低音、interrupted/limit 中音警示）/ title-marker（🔔 需要你 / ⏳ 闪烁）/ dom-toast（权限 denied/不可用时兜底）。
   - 点击通知：`window.focus()` + `openSession(id)`。v0.6.3 主路径 `uiWorkspace.openSession(id)`（真正切视图），`binding(id)?.session.open()` 降为老宿主兜底。
     - **前置闸门**（对齐官方 `sessionLinkState`，client-ui-schedule/lib/types/client/session-link.js）：`workspaces.state==='error'` / `sessions.phase==='pending'` / `workspaces.phase==='pending'` / `archivedSessionIds` 命中 / **不在 `sessions.ids`**（刻意用 `ids` 而非 `byId`，因 byId 另含本地兜底行）—— 任一命中即不跳。投影不可读（服务缺失）同样不跳：宁可漏跳，不冒险跳进归档。
@@ -105,7 +105,7 @@ const DEFAULT_CONFIG = {
 ## 6. 行为规则（去重/节流/静默）
 
 - dedupeKey：`${kind}:${sessionId}`（needs-you 追加交互 key：`needs-you:${sid}:${interactionKey}`）；done 追加 turn 粒度（用 ts 窗口即可，见下）。
-- 去重窗口：host 帧级 3000ms（同 key 静默丢弃）；浏览器同 key 2s 窗口 + Web Locks；done 另有会话级节流 `minIntervalMs` 6s（双源共用：SSE done 与 uiSession done 视为同 key）。
+- 去重窗口：host 帧级 3000ms（同 key 静默丢弃）；浏览器同 key 2s 窗口 + Web Locks + `localStorage` `dshPharos.sseSeen` 跨标签去重；done 另有会话级节流 `minIntervalMs` 6s（双源共用：SSE done 与 uiSession done 视为同 key）。
 - 静默：`currentQuiet`——needs-you 时当前会话 + 页面聚焦 → 只亮标记不弹；`doneHiddenOnly`——done 仅页面隐藏时弹（v0.3 默认）。
 - quiet hours：`quietHours.enabled` 时在 [start,end) 区间（跨午夜）静默 on-screen 渠道与 webhook（host 侧读同一配置）。
 - 二次提醒：needs-you 挂起 reAlertMs(10min) 补发一次（v0.3 保留；浏览器侧实现）。

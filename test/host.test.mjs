@@ -3076,6 +3076,40 @@ if (!stats) {
   disposer();
 }
 
+// ---- 46. issue #25 / #36：模板单趟替换防 $ 转义与二次展开 + 兜底事件归属收敛 ----
+{
+  // 单趟替换：$&, $', $`, $$ 与 {note} 字面量保留且不二次展开
+  const tricky = webhook.renderTemplate('### {title}\n{note}', {
+    sessionTitle: "A$&B $' $` $$ {note}",
+    note: 'BODY',
+  });
+  assert(tricky.includes("A$&B $' $` $$ {note}") && tricky.includes('BODY'),
+    `#25 renderTemplate 单趟替换不发生 $ 转义或二次展开（实得 ${JSON.stringify(tricky)}）`);
+
+  // 无会话归属的 agent/error 两次均产出且 dedupeKey 互不碰撞
+  const { ctx, disposer } = setup({ dedupeMs: 5000, watchdogIntervalMs: 0 });
+  const sse = callApi(ctx, '/pharos/api/stream');
+  await wait(20);
+  fireAgentEvent(ctx, 'agent/error', { error: new Error('err-1') });
+  fireAgentEvent(ctx, 'agent/error', { error: new Error('err-2') });
+  // 无会话归属的 agent/request-error 两次均产出且 dedupeKey 互不碰撞
+  fireAgentEvent(ctx, 'agent/request-error', { failure: { code: 'net', message: 'req-1' } });
+  fireAgentEvent(ctx, 'agent/request-error', { failure: { code: 'net', message: 'req-2' } });
+  // 无会话归属的 agent/status idle 静默不产帧
+  fireAgentEvent(ctx, 'agent/status', { status: 'idle' });
+  await wait(30);
+  const framesGot = sse.res.body.split('\n\n')
+    .filter((b) => b.includes('event: pharos'))
+    .map((b) => JSON.parse(/data: (.+)/.exec(b)[1]));
+  const errFrames = framesGot.filter((f) => f.sessionId === 'unknown' && f.kind === 'error');
+  const keys = new Set(errFrames.map((f) => f.dedupeKey));
+  assert(errFrames.length === 4 && keys.size === 4,
+    `#25/#36 两次无归属 agent/error 与两次 agent/request-error 均产出且 dedupeKey 唯一（实得 ${errFrames.length} 帧 / ${keys.size} key）`);
+  assert(framesGot.filter((f) => f.kind === 'done').length === 0,
+    '#36 无归属 agent/status idle 静默不产 done 帧');
+  disposer();
+}
+
 console.log(failed === 0
   ? `\nhost.test: 全部断言通过（${passed} 项）`
   : `\nhost.test: ${failed} 项失败 / ${passed} 项通过`);

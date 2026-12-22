@@ -65,7 +65,7 @@ minor 版：修 [issue #1](https://github.com/Leo-Cjw/dsh-pharos/issues/1) —�
 
 ### 验证
 
-- `npm test` 现含三个套件：smoke **349 项** + host **352 项** + Windows 原生助手/安装/前台交接 **193 项**，全部通过。
+- `npm test` 现含三个套件：smoke **349 项** + host **352 项** + Windows 原生助手/安装/前台交接（**84 项断言**，其中 11 项仅在 Windows 执行），全部通过。
 - 新增 Windows 模型按上述 ID 规则与 64 字符上限，模拟「构造成功但原生不显示」，校准短 ID 成功、旧长 tag 失败；覆盖 done/error/interrupted/limit/job/remote/workflow 与「需要你」都能收到 show。**该模型是源码契约回归，不替代 Windows 实机。**
 - 反向检查：只把生产通知构造行改回旧 tag → smoke 出现 17 项失败；恢复后全套通过。
 - 实机（Windows 本机，2026-10-10 ~ 10-13）：真实完成与 remote 均已验证；第 19 轮 C→A→B 三条通知连续点击，每次从 Sourcetree 自动恢复 DSH 并进入正确主/子会话，用户验收通过。

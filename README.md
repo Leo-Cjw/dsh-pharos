@@ -2,7 +2,7 @@
 
 > 法罗斯灯塔（Pharos of Alexandria），世界七大奇迹之一，为夜航者引航。它在你离开 DSH 时替你守望：**任务完成、出错需要你知道、或是模型在等你操作**——灯塔亮起，把你唤回。
 
-DSH 桌面端守望提醒插件：**「需要你操作」+「回复完成」+「运行出错 / 被中断 / 达到上限 / 后台任务」多路提醒** — 系统通知 + 分音型提示音 + 标题标记 + 可选的 Webhook 出站推送，专为"问完就切走、后台等结果"设计。**点击通知可直接跳转到对应会话**（同类四个社区插件在当前运行时都做不到，见[复盘](docs/postmortem-0.6.3-nav.md)）；macOS / Windows / 浏览器三条通知通道，Windows 走原生 Toast。浏览器半**零依赖、零 peer 声明**，无兼容性门槛。
+DSH 桌面端守望提醒插件：**「需要你操作」+「回复完成」+「运行出错 / 被中断 / 达到上限 / 后台任务」多路提醒** — 系统通知 + 分音型提示音 + 标题标记 + 可选的 Webhook 出站推送，专为"问完就切走、后台等结果"设计。**点击通知可直接跳转到对应会话**（同类四个社区插件在当前运行时都做不到，见[复盘](https://github.com/Leo-Cjw/dsh-pharos/blob/main/docs/postmortem-0.6.3-nav.md)）；macOS / Windows / 浏览器三条通知通道，Windows 走原生 Toast。浏览器半**零依赖、零 peer 声明**，无兼容性门槛。
 
 ## 提醒时机
 
@@ -32,27 +32,27 @@ DSH 桌面端守望提醒插件：**「需要你操作」+「回复完成」+「
 
 ## 效果示意
 
-![macOS 系统通知：回复完成](assets/screenshot-1-notification.png)
+![macOS 系统通知：回复完成](https://raw.githubusercontent.com/Leo-Cjw/dsh-pharos/main/assets/screenshot-1-notification.png)
 
-![macOS 工作流通知：阶段推进与多 agent 结束提醒](assets/screenshot-2-workflow-notifications.png)
+![macOS 工作流通知：阶段推进与多 agent 结束提醒](https://raw.githubusercontent.com/Leo-Cjw/dsh-pharos/main/assets/screenshot-2-workflow-notifications.png)
 
-![Windows 插件详情：灯塔图标、v0.6.3 版本与当前说明](assets/screenshot-3-overview.png)
+![Windows 插件详情：灯塔图标、v0.6.3 版本与当前说明](https://raw.githubusercontent.com/Leo-Cjw/dsh-pharos/main/assets/screenshot-3-overview.png)
 
-![Windows 基本设置：当轮统计、自动保存、自动聚焦与通知保留说明](assets/screenshot-4-settings-basic.png)
+![Windows 基本设置：当轮统计、自动保存、自动聚焦与通知保留说明](https://raw.githubusercontent.com/Leo-Cjw/dsh-pharos/main/assets/screenshot-4-settings-basic.png)
 
-![Windows 提醒时机：关闭、仅页面隐藏时提醒、始终提醒三档与免打扰](assets/screenshot-5-settings-timing.png)
+![Windows 提醒时机：关闭、仅页面隐藏时提醒、始终提醒三档与免打扰](https://raw.githubusercontent.com/Leo-Cjw/dsh-pharos/main/assets/screenshot-5-settings-timing.png)
 
-![Windows 过滤配置：免打扰、子代理与工作流开关、Webhook 自动保存](assets/screenshot-6-settings-filter-webhook.png)
+![Windows 过滤配置：免打扰、子代理与工作流开关、Webhook 自动保存](https://raw.githubusercontent.com/Leo-Cjw/dsh-pharos/main/assets/screenshot-6-settings-filter-webhook.png)
 
-![Windows 已安装插件列表：灯塔图标与当前描述](assets/screenshot-7-plugins-windows.png)
+![Windows 已安装插件列表：灯塔图标与当前描述](https://raw.githubusercontent.com/Leo-Cjw/dsh-pharos/main/assets/screenshot-7-plugins-windows.png)
 
-![Windows 测试与 Debug：测试按钮用途、日志入口及自动保存状态](assets/screenshot-8-settings-debug.png)
+![Windows 测试与 Debug：测试按钮用途、日志入口及自动保存状态](https://raw.githubusercontent.com/Leo-Cjw/dsh-pharos/main/assets/screenshot-8-settings-debug.png)
 
-![Windows Webhook 消息格式：禁用示例中的简洁、详细、自定义三档](assets/screenshot-9-webhook-formats.png)
+![Windows Webhook 消息格式：禁用示例中的简洁、详细、自定义三档](https://raw.githubusercontent.com/Leo-Cjw/dsh-pharos/main/assets/screenshot-9-webhook-formats.png)
 
 > 前两张保留为 macOS 历史真实通知示例；其余截图于 2026-10-11 在 Windows 本机拍摄（当时界面标注 v0.6.3，现该版本已发布）。基本设置与提醒时机两张已按 `cf214de` 实际安装代码重拍，显示“最近 3 条”工作流进展提示；其余原图入库于 `c334fb4`、裁切于 `2938c5d`。Windows 图片仅裁掉空白和无关背景，保留真实文字与控件。设置页截图展示当轮统计、基本设置、三档提醒时机、免打扰、过滤、Webhook、高级、测试与 Debug。Webhook 格式图使用已禁用的临时示例和 `example.invalid` 地址，拍摄后已恢复空列表，没有配置真实密钥。
 
-工作流图来自 macOS 的真实多 agent 工作流（3 个并发 agent）通知栈，正文带工作流名 `multi-agent-audit`；最上方「任务已完成」是主会话整体完成。它不代表 Windows 工作流实机验收。Windows 的通知显示和点击结果见 [验收记录](docs/issue-1-windows-notifications.md)；这里尚未附 Windows 系统通知横幅截图。截图维护清单见 [截图指南](docs/screenshot-guide.md)。
+工作流图来自 macOS 的真实多 agent 工作流（3 个并发 agent）通知栈，正文带工作流名 `multi-agent-audit`；最上方「任务已完成」是主会话整体完成。它不代表 Windows 工作流实机验收。Windows 的通知显示和点击结果见 [验收记录](https://github.com/Leo-Cjw/dsh-pharos/blob/main/docs/issue-1-windows-notifications.md)；这里尚未附 Windows 系统通知横幅截图。截图维护清单见 [截图指南](https://github.com/Leo-Cjw/dsh-pharos/blob/main/docs/screenshot-guide.md)。
 
 ## 配置
 
@@ -66,7 +66,7 @@ v0.4 起：host 半在线时以服务端配置为准（`/pharos/api/config`，�
 - **一键测试按钮**：测试页内提示和声音；不验证系统通知。验证 Windows 系统通知请使用真实事件或 `POST /pharos/api/trigger`（`configApi` 缺失时，远程按钮回退该接口）。
 - **Debug 面板**：配置来源 / host 在线状态 / SSE 状态与**帧计数** / 权限 / 绑定状态 / 实时日志。点击刷新可查看 `recentNotifications`：`requested` 仅表示构造成功，`shown` 表示收到宿主显示回调，`error` 表示异步失败，`suppressed` 含静默原因。无回调不算显示成功，`shown` 也不能证明用户看到了横幅。
 
-- **跳转轨迹**（v0.6.3 新增，见 [复盘](docs/postmortem-0.6.3-nav.md)）：「点击通知跳转会话」是**静默失败**的功能——横幅照弹、点击照接收、界面不动时没有任何提示。因此 `debug()`（控制台 `window.__dshPharos.debug()`）除原有字段外还暴露：
+- **跳转轨迹**（v0.6.3 新增，见 [复盘](https://github.com/Leo-Cjw/dsh-pharos/blob/main/docs/postmortem-0.6.3-nav.md)）：「点击通知跳转会话」是**静默失败**的功能——横幅照弹、点击照接收、界面不动时没有任何提示。因此 `debug()`（控制台 `window.__dshPharos.debug()`）除原有字段外还暴露：
   - `deliverLog` —— 每次通知投递走哪条渠道（`system-notification` / `dom-toast`）、发了什么、是否挂了点击回调
   - `navLog` —— 每次点击的判定：`outcome`（`navigated` / `gate-blocked` / `fallback-open` …）、`from`（点击来自系统通知还是页内 toast）、`via`（导航路径）、`alreadyCurrent`（点了是否本来就是当前会话）、`detail`（被哪条闸门拦住）
   - `navService` —— `uiWorkspace` / `workspaces` 可用性与缓存状态、两个投影的 `phase`
@@ -74,7 +74,7 @@ v0.4 起：host 半在线时以服务端配置为准（`/pharos/api/config`，�
 
   排查「点了没跳」时先看这四个字段，不要凭现象猜。
 
-Windows「只有声音」（真实事件无系统通知）的定位、修复与实机验收见 [issue #1 修复记录](docs/issue-1-windows-notifications.md)；根因是原生 tag 超过 WinRT 的 64 字符上限，**v0.6.4 修复**。系统通知不传会话 ID tag；事件去重仍由 SSE 去重和完成节流完成。
+Windows「只有声音」（真实事件无系统通知）的定位、修复与实机验收见 [issue #1 修复记录](https://github.com/Leo-Cjw/dsh-pharos/blob/main/docs/issue-1-windows-notifications.md)；根因是原生 tag 超过 WinRT 的 64 字符上限，**v0.6.4 修复**。系统通知不传会话 ID tag；事件去重仍由 SSE 去重和完成节流完成。
 
 Windows Electron 在本机 host 支持时使用隐藏的系统 Windows PowerShell 原生助手发送通知，以独立应用身份 `DSH Pharos Notifications` 显示。助手保持 COM 激活监听，通知携带一次性随机票据；点击经本机 host/SSE 返回原始会话 ID、调用 `uiWorkspace.openSession`。每次 COM 点击先核验存活票据和当前自动聚焦开关，再向通过名称、会话与启动时间校验的宿主父进程（DSH 主进程）移交前台权限，随后消费票据并通过固定 `dsh://open` 请求恢复窗口。权限按次交接，不向所有进程授权，不改系统前台锁策略。通知 tag 和 launch 参数不包含会话 ID；关闭自动聚焦时不授权、只在后台切换会话。v0.6.4 已通过第十九轮 C→A→B 连续点击：每次从 Sourcetree 自动恢复 DSH，并导航到正确主/子会话；此前仅闪烁任务栏的问题已在本机复验通过。
 
@@ -199,7 +199,7 @@ lib/settings-view.js# 设置页规范源（内联进 client.js，改后运行 to
 | 未处理二次提醒 | dsh-turn-notify（10 分钟）| ✅ |
 | 通知不可用时标题闪烁兜底 | dsh-turn-notify | ✅（⏳，6s）|
 | 耗时小结 | dsh-turn-notify / dsh-session-notify | ✅（客户端计时；token/TPS 需 host 侧数据，未做）|
-| 点击通知直达会话 | dsh-notify-me / dsh-my-notify | ✅ **v0.6.3 真正可用**（同类四个插件在当前运行时都无法跳转，详见[复盘](docs/postmortem-0.6.3-nav.md)）|
+| 点击通知直达会话 | dsh-notify-me / dsh-my-notify | ✅ **v0.6.3 真正可用**（同类四个插件在当前运行时都无法跳转，详见[复盘](https://github.com/Leo-Cjw/dsh-pharos/blob/main/docs/postmortem-0.6.3-nav.md)）|
 | 设置页（设置→消息通知）| dsh-turn-notify / dsh-my-notify | ✅ v0.4（`settings.section` 槽位——与两个对标插件同款；React 经模块表 `require('react')`）|
 | 多事件分类（出错/被中断/达到上限）+ 独立音效 | dsh-turn-notify | ✅ v0.4（host 半 `session/event` reason.kind 归一定类 → SSE 帧；error 重低音、interrupted/limit 中音警示）|
 | 出站 webhook（企微/飞书/钉钉/通用 + 加签/重试/失败缓冲）| dsh-my-notify | ✅ v0.4（host 半 `/pharos/api/stream` 双通道之一）|
@@ -217,7 +217,7 @@ lib/settings-view.js# 设置页规范源（内联进 client.js，改后运行 to
 - 点击通知通过 `uiWorkspace.openSession` 切换已有会话；归档、已删除或尚未就绪的会话不保证跳转。Windows 窗口恢复依赖 DSH 注册的 `dsh://open` 协议及同机 host；关闭自动聚焦后只切后台会话，不恢复窗口。
 - 宿主原生 osascript 通知（`hostNotify`）未实现，该配置项仅保留兼容。Windows 窗口恢复新增 `node:child_process`，只启动系统 `explorer.exe` 打开固定 `dsh://open`，不执行 shell、不接受请求提供的命令或 URL。历史投稿清单的「无 child_process」描述已不适用于 v0.6.4（Windows 窗口恢复引入），插件市场收录条目已按实际代码复核。跨设备通知仍请用 Webhook。
 - **工作流提醒（v0.6）默认关闭**，需在设置页开启 `workflowEvents`；开启需**重启 DSH** 生效（订阅在启动时建立），关闭则即时生效。`workflowLog`（高频旁白）可**独立**开启，只进调试队列不弹通知。
-  → 完整效果、触发条件与排查步骤见 **[docs/sop-workflow-events.md](docs/sop-workflow-events.md)**（SOP）。 要实机验证？现成的工作流 prompt 见 **[docs/sop-verify-workflow-prompt.md](docs/sop-verify-workflow-prompt.md)**。
+  → 完整效果、触发条件与排查步骤见 **[docs/sop-workflow-events.md](https://github.com/Leo-Cjw/dsh-pharos/blob/main/docs/sop-workflow-events.md)**（SOP）。 要实机验证？现成的工作流 prompt 见 **[docs/sop-verify-workflow-prompt.md](https://github.com/Leo-Cjw/dsh-pharos/blob/main/docs/sop-verify-workflow-prompt.md)**。
   ⚠️ **普通对话不会产生工作流事件** —— 仅当模型执行多 agent 工作流任务、脚本调用 `phase()`/`agent()` 时才有提醒。
 - 工作流**帧本身**的 `agentType` 恒为 `root`，因此「跳过子代理事件」**对工作流提醒无效**—— 这是刻意取舍：若标 `subagent`，默认的 `skipSubagents=true` 会把整组提醒全部吞掉。
   但**子代理会话自己**的「任务已完成」通知会被该开关正确过滤 —— host 判出子代理后下发 sessionId：
