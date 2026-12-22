@@ -3021,6 +3021,45 @@ if (!m1Ready) {
       'Issue #29: 设置页展示通知权限、重启标注并按平台控制 Windows 文案');
     m1a(codeOnly.includes('pharosApiUrl("webhooks/failures")') && codeOnly.includes('data-pharos-webhook-failures'),
       'Issue #33: 设置页拉取并展示 webhook 失败记录');
+
+    // #59 / #60 / #61: watchdog SSE、desktopSuppressed、eventToggles 与设置页字段
+    const r59 = m1Reload({ bag: { pageFocus: false } });
+    global.EventSource.instances.length = 0;
+    const ui59 = m1Apply(r59, { extraRows: { W59: { id: 'W59', displayTitle: '看门狗会话' } } });
+    const api59 = r59.context.window.__dshPharos;
+    const es59 = r59.ES.instances.at(-1);
+    api59.setConfig({ doneNotifyMode: 'always', minIntervalMs: 0, eventToggles: {} });
+    es59.dispatch(m1Frame('watchdog', 'W59', '工具 bash 连续调用 5 次', { subtype: 'tool-loop', dedupeKey: 'wd-59' }), 'pharos');
+    await m1Wait(30);
+    m1a(r59.bag.notifications.some((n) => n.title === '任务疑似卡住' && n.body.includes('看门狗会话')),
+      'Issue #59: watchdog SSE 帧正常投递「任务疑似卡住」通知');
+
+    // desktopSuppressed 帧跳过通知但仍写入 debugFrameRing
+    const beforeSup = r59.bag.notifications.length;
+    es59.dispatch(m1Frame('done', 'W59', '被路由静默', { desktopSuppressed: true, dedupeKey: 'rt-sup' }), 'pharos');
+    await m1Wait(30);
+    m1a(r59.bag.notifications.length === beforeSup
+      && api59.debug().recentFrames.some((f) => f.note === '被路由静默'),
+    'Issue #60: desktopSuppressed=true 跳过桌面通知但保留 debug 帧');
+
+    // eventToggles 抑制 SSE 与本地 done / attention
+    api59.setConfig({ eventToggles: { done: false, 'needs-you': false } });
+    es59.dispatch(m1Frame('done', 'W59', '被 eventToggles 屏蔽', { dedupeKey: 'et-done' }), 'pharos');
+    await m1Wait(30);
+    m1a(r59.bag.notifications.length === beforeSup,
+      'Issue #60: eventToggles.done=false 抑制 SSE done 通知');
+    ui59.teardown();
+
+    // 设置页字段契约检查
+    m1a(codeOnly.includes('"data-pharos-field": "hostNotify"') && codeOnly.includes('hostNotifySupported')
+      && codeOnly.includes('macOS osascript') && codeOnly.includes('Linux notify-send'),
+    'Issue #61: 设置页包含 hostNotify 开关与平台状态徽标');
+    m1a(codeOnly.includes('"data-pharos-section": "watchdog"') && codeOnly.includes('watchdog.stallMs')
+      && codeOnly.includes('watchdog.toolLoopThreshold') && codeOnly.includes('watchdog.compactionLoopThreshold'),
+    'Issue #59: 设置页包含 Watchdog 配置卡片');
+    m1a(codeOnly.includes('"data-pharos-section": "eventToggles"') && codeOnly.includes('"data-pharos-section": "routingRules"')
+      && codeOnly.includes('data-pharos-add-rule') && codeOnly.includes('{cwd}{branch}{workspace}'),
+    'Issue #60: 设置页包含事件总开关、路由规则编辑器与新模板变量提示');
   }
 }
 
