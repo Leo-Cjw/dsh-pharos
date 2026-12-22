@@ -2966,6 +2966,62 @@ if (!m1Ready) {
       'Issue #51: 设置页包含 Telegram Chat ID 输入框');
     ui.teardown();
   }
+
+  // ---- Issue #3, #15, #18, #26, #27, #28, #29, #33: UX 与可靠性债回归 ----
+  {
+    // #3: nativeDeliveryChain 链尾结构性 .catch 兜底
+    m1a(codeOnly.includes('nativeDeliveryChain = nativeDeliveryChain.then(') && codeOnly.includes('native delivery chain error:'),
+      'Issue #3: nativeDeliveryChain 包含结构性 .catch 兜底');
+
+    // #15: quietHours 严格 HH:mm（非法时间如 "25:00" / "abc" 不静默）
+    const frozenAt10 = class FDate extends Date {
+      constructor(...a) { super(...(a.length ? a : [new Date(2026, 0, 1, 10, 0, 0).getTime()])); }
+      static now() { return new Date(2026, 0, 1, 10, 0, 0).getTime(); }
+    };
+    const r15 = m1Reload({ DateCtor: frozenAt10, bag: { pageFocus: false } });
+    global.EventSource.instances.length = 0;
+    const ui15 = m1Apply(r15, { extraRows: { Q15: { id: 'Q15', displayTitle: '静默测试' } } });
+    const api15 = r15.context.window.__dshPharos;
+    const es15 = r15.ES.instances.at(-1);
+    api15.setConfig({ quietHours: { enabled: true, start: '09:00', end: '25:00' }, doneNotifyMode: 'always', minIntervalMs: 0 });
+    es15.dispatch(m1Frame('done', 'Q15', '非法 end 不静默', { dedupeKey: 'q15-bad' }), 'pharos');
+    await m1Wait(30);
+    m1a(r15.bag.notifications.length === 1, 'Issue #15: 非法 quietHours（25:00）不误判为静默（与 host 同口径）');
+    ui15.teardown();
+
+    // #18: 系统通知正文不重复会话名前缀与统计括号
+    const r18 = m1Reload({ bag: { pageFocus: false } });
+    global.EventSource.instances.length = 0;
+    const ui18 = m1Apply(r18, { extraRows: { D18: { id: 'D18', displayTitle: '上传插件' } } });
+    const api18 = r18.context.window.__dshPharos;
+    const es18 = r18.ES.instances.at(-1);
+    api18.setConfig({ doneNotifyMode: 'always', minIntervalMs: 0 });
+    es18.dispatch(m1Frame('done', 'D18', '任务完成：「上传插件」（耗时 11s，12000 tokens）', { durationMs: 11000, dedupeKey: 'd18-done' }), 'pharos');
+    await m1Wait(30);
+    const doneNotif = r18.bag.notifications.find((n) => n.title === '任务已完成');
+    m1a(!!doneNotif && !doneNotif.body.includes('任务完成：「上传插件」') && !doneNotif.body.includes('12000 tokens'),
+      'Issue #18: done 系统通知正文不重复展示会话名前缀与统计括号');
+    es18.dispatch(m1Frame('error', 'D18', '出错：「上传插件」 Connection error.', { dedupeKey: 'd18-err' }), 'pharos');
+    await m1Wait(30);
+    const errNotif = r18.bag.notifications.find((n) => n.title === '运行出错');
+    m1a(!!errNotif && !errNotif.body.includes('出错：「上传插件」') && errNotif.body.includes('Connection error.'),
+      'Issue #18: error 系统通知正文不重复展示会话名前缀且保留错误细节');
+    ui18.teardown();
+
+    // #26/#27/#28/#29/#33: 设置页契约检查
+    m1a(codeOnly.includes('if (L.hostState === "loading") { saveBox.dirty = true; scheduleSave(); return; }'),
+      'Issue #26: 初载窗口期改动会重排 scheduleSave');
+    m1a(codeOnly.includes('saveLocal("PUT 失败退化", true)') && codeOnly.includes('data-pharos-save-pill'),
+      'Issue #26: PUT 失败走错误分支且顶栏含保存状态胶囊');
+    m1a(codeOnly.includes('确定恢复默认设置？') && codeOnly.includes('data-pharos-undo-reset'),
+      'Issue #27: 恢复默认含二次确认与撤销重置入口');
+    m1a(codeOnly.includes('function draftRows(list, prevRows)') && codeOnly.includes('（当前：全部事件）'),
+      'Issue #28: draftRows 保留既有 _key 且事件复选框含动态摘要');
+    m1a(codeOnly.includes('data-pharos-perm') && codeOnly.includes('（需重启 DSH 生效）') && codeOnly.includes('isWindowsPlatform'),
+      'Issue #29: 设置页展示通知权限、重启标注并按平台控制 Windows 文案');
+    m1a(codeOnly.includes('pharosApiUrl("webhooks/failures")') && codeOnly.includes('data-pharos-webhook-failures'),
+      'Issue #33: 设置页拉取并展示 webhook 失败记录');
+  }
 }
 
 console.log(failed + m1Failed === 0
