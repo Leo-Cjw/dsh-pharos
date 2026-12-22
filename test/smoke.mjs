@@ -665,6 +665,7 @@ const m1Wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // group 隔离：fresh reload + apply（每个 group 独立 bundle/状态）
 function m1Reload(opts = {}) {
+  localStorageStore.delete('dshPharos.sseSeen');
   return reload(opts);
 }
 function m1Apply(r, { extraRows = {}, noUiWorkspace = false, noWorkspaces = false } = {}) {
@@ -3096,6 +3097,83 @@ if (!m1Ready) {
     m1a(rRt.bag.notifications.length === afterFirst,
       'PR #62: reAlert 回调触发时重查 eventToggles，已关闭则不再补发');
     uiRt.teardown();
+
+    // #14: apply → teardown → apply 后原生通知仍可正常发送
+    {
+      const nativeCalls = [];
+      const r14 = m1Reload({
+        notificationStyle: 'web',
+        userAgent: 'Windows NT Electron/44.0.0',
+        bag: { pageFocus: false },
+        fetch: async (url, init) => {
+          const u = String(url);
+          if (u.includes('native-notifications') && init?.method === 'POST') nativeCalls.push(u);
+          if (u.endsWith('/config')) return { ok: true, json: async () => ({ enabled: true, toast: true, desktopNativeNotifications: true }) };
+          return { ok: true, json: async () => ({ requested: true, id: 'n-1' }) };
+        },
+      });
+      global.EventSource.instances.length = 0;
+      const ui14a = m1Apply(r14, { extraRows: { N14: { id: 'N14', displayTitle: '热重载测试' } } });
+      await m1Wait(20);
+      ui14a.teardown();
+      const ui14b = m1Apply(r14, { extraRows: { N14: { id: 'N14', displayTitle: '热重载测试' } } });
+      await m1Wait(20);
+      const es14 = r14.ES.instances.at(-1);
+      r14.context.window.__dshPharos.setConfig({ doneNotifyMode: 'always', minIntervalMs: 0 });
+      es14.dispatch(m1Frame('error', 'N14', '重挂后报错', { dedupeKey: 'n14-after-reapply' }), 'pharos');
+      await m1Wait(30);
+      m1a(nativeCalls.length >= 1, 'Issue #14: apply → teardown → apply 后 nativeDisposed 复位，原生通知正常请求');
+      ui14b.teardown();
+    }
+
+    // #17: 两个 client 实例共享 localStorage，消费同一 SSE 帧只弹 1 条
+    {
+      const sharedStore = new Map();
+      const sharedLocalStorage = {
+        getItem: (k) => (sharedStore.has(k) ? sharedStore.get(k) : null),
+        setItem: (k, v) => { sharedStore.set(k, String(v)); },
+        removeItem: (k) => { sharedStore.delete(k); },
+      };
+      const r17a = m1Reload({ bag: { pageFocus: false } });
+      const r17b = m1Reload({ bag: { pageFocus: false } });
+      r17a.context.window.localStorage = sharedLocalStorage;
+      r17b.context.window.localStorage = sharedLocalStorage;
+      global.EventSource.instances.length = 0;
+      const ui17a = m1Apply(r17a, { extraRows: { T17: { id: 'T17', displayTitle: '跨标签测试' } } });
+      const es17a = r17a.ES.instances.at(-1);
+      const ui17b = m1Apply(r17b, { extraRows: { T17: { id: 'T17', displayTitle: '跨标签测试' } } });
+      const es17b = r17b.ES.instances.at(-1);
+      r17a.context.window.__dshPharos.setConfig({ doneNotifyMode: 'always', minIntervalMs: 0 });
+      r17b.context.window.__dshPharos.setConfig({ doneNotifyMode: 'always', minIntervalMs: 0 });
+      const dupFrame = m1Frame('error', 'T17', '同一个错误', { dedupeKey: 'xt-same-frame' });
+      es17a.dispatch(dupFrame, 'pharos');
+      es17b.dispatch(dupFrame, 'pharos');
+      await m1Wait(40);
+      const totalNotifs = r17a.bag.notifications.length + r17b.bag.notifications.length;
+      m1a(totalNotifs === 1, `Issue #17: 双标签共享 localStorage 消费同一帧只投递 1 条（实得 ${totalNotifs}）`);
+      ui17a.teardown();
+      ui17b.teardown();
+    }
+
+    // #21: 内联同步不变式守护 + DEFAULT_CONFIG key 集合完全一致
+    {
+      const { renderClientWithSettingsView } = await import('../tools/sync-settings-view.mjs');
+      const storeMod = await import('../lib/host/store.js');
+      const viewPath = new URL('../lib/settings-view.js', import.meta.url);
+      const clientPath = new URL('../lib/client.js', import.meta.url);
+      const viewDisk = fs.readFileSync(viewPath, 'utf8');
+      const clientDisk = fs.readFileSync(clientPath, 'utf8');
+      m1a(renderClientWithSettingsView(viewDisk, clientDisk) === clientDisk,
+        'Issue #21: lib/client.js 内联区与 lib/settings-view.js 完全同步');
+
+      const r21 = m1Reload();
+      const ui21 = m1Apply(r21);
+      const clientKeys = Object.keys(r21.context.window.__dshPharos.config()).sort().join(',');
+      const storeKeys = Object.keys(storeMod.DEFAULT_CONFIG).sort().join(',');
+      m1a(clientKeys === storeKeys,
+        `Issue #21: client DEFAULT_CONFIG 与 host store.DEFAULT_CONFIG key 集合完全一致`);
+      ui21.teardown();
+    }
   }
 }
 
