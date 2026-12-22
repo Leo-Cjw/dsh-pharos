@@ -3098,35 +3098,117 @@ if (!m1Ready) {
       'PR #62: reAlert 回调触发时重查 eventToggles，已关闭则不再补发');
     uiRt.teardown();
 
-    // #14: apply → teardown → apply 后原生通知仍可正常发送
+    // #14: 在途 deferred fetch + teardown → 立即 apply → 旧 DELETE 不误删新 clientId、旧失败不复活弹 toast
     {
-      const nativeCalls = [];
+      const posts = [];
+      const deletes = [];
+      let rejectStale;
+      const stalePromise = new Promise((_, rej) => { rejectStale = rej; });
       const r14 = m1Reload({
         notificationStyle: 'web',
         userAgent: 'Windows NT Electron/44.0.0',
         bag: { pageFocus: false },
         fetch: async (url, init) => {
           const u = String(url);
-          if (u.includes('native-notifications') && init?.method === 'POST') nativeCalls.push(u);
           if (u.endsWith('/config')) return { ok: true, json: async () => ({ enabled: true, toast: true, desktopNativeNotifications: true }) };
-          return { ok: true, json: async () => ({ requested: true, id: 'n-1' }) };
+          if (u.includes('native-notifications') && init?.method === 'DELETE') {
+            deletes.push(JSON.parse(init.body).clientId);
+            return { ok: true, json: async () => ({ released: true }) };
+          }
+          if (u.includes('native-notifications') && init?.method === 'POST') {
+            const body = JSON.parse(init.body);
+            posts.push(body);
+            if (posts.length === 1) return stalePromise;
+            return { ok: true, json: async () => ({ requested: true, id: 'n-' + posts.length }) };
+          }
+          return { ok: true, json: async () => ({ requested: true, id: 'n-ok' }) };
         },
       });
       global.EventSource.instances.length = 0;
       const ui14a = m1Apply(r14, { extraRows: { N14: { id: 'N14', displayTitle: '热重载测试' } } });
       await m1Wait(20);
+      const es14a = r14.ES.instances.at(-1);
+      r14.context.window.__dshPharos.setConfig({ doneNotifyMode: 'always', minIntervalMs: 0 });
+      es14a.dispatch(m1Frame('error', 'N14', '旧周期在途错误', { dedupeKey: 'n14-stale' }), 'pharos');
+      await m1Wait(10);
       ui14a.teardown();
       const ui14b = m1Apply(r14, { extraRows: { N14: { id: 'N14', displayTitle: '热重载测试' } } });
       await m1Wait(20);
-      const es14 = r14.ES.instances.at(-1);
+      const es14b = r14.ES.instances.at(-1);
       r14.context.window.__dshPharos.setConfig({ doneNotifyMode: 'always', minIntervalMs: 0 });
-      es14.dispatch(m1Frame('error', 'N14', '重挂后报错', { dedupeKey: 'n14-after-reapply' }), 'pharos');
+      es14b.dispatch(m1Frame('error', 'N14', '新周期错误', { dedupeKey: 'n14-new' }), 'pharos');
+      await m1Wait(20);
+      const beforeRejectToasts = toastCount(r14);
+      rejectStale(new Error('late network error'));
       await m1Wait(30);
-      m1a(nativeCalls.length >= 1, 'Issue #14: apply → teardown → apply 后 nativeDisposed 复位，原生通知正常请求');
+      m1a(posts.length === 2, `Issue #14: 旧/新周期各发起 1 次 native POST（实得 ${posts.length}）`);
+      m1a(deletes.length === 1 && deletes[0] === posts[0].clientId && deletes[0] !== posts[1].clientId,
+        'Issue #14: 旧周期 teardown 的 DELETE 使用旧 clientId，不误删新周期通知');
+      m1a(toastCount(r14) === beforeRejectToasts,
+        'Issue #14: 旧周期在途 POST 迟到失败不会在新周期复活补弹 DOM toast');
       ui14b.teardown();
     }
 
-    // #17: 两个 client 实例共享 localStorage，消费同一 SSE 帧只弹 1 条
+    // #17: 混合 pageFocus（默认 doneNotifyMode="hidden"）：前台标签抑制不得抢占后台标签的共享 key
+    {
+      const sharedStore = new Map();
+      const sharedLocalStorage = {
+        getItem: (k) => (sharedStore.has(k) ? sharedStore.get(k) : null),
+        setItem: (k, v) => { sharedStore.set(k, String(v)); },
+        removeItem: (k) => { sharedStore.delete(k); },
+      };
+      const r17a = m1Reload({ bag: { pageFocus: true } });
+      const r17b = m1Reload({ bag: { pageFocus: false } });
+      r17a.context.window.localStorage = sharedLocalStorage;
+      r17b.context.window.localStorage = sharedLocalStorage;
+      global.EventSource.instances.length = 0;
+      const ui17a = m1Apply(r17a, { extraRows: { T17: { id: 'T17', displayTitle: '混合焦点测试' } } });
+      const es17a = r17a.ES.instances.at(-1);
+      const ui17b = m1Apply(r17b, { extraRows: { T17: { id: 'T17', displayTitle: '混合焦点测试' } } });
+      const es17b = r17b.ES.instances.at(-1);
+      const doneFrame = m1Frame('done', 'T17', '任务完成', { dedupeKey: 'xt-done-hidden' });
+      es17a.dispatch(doneFrame, 'pharos');
+      es17b.dispatch(doneFrame, 'pharos');
+      await m1Wait(40);
+      m1a(r17a.bag.notifications.length === 0 && r17b.bag.notifications.length === 1,
+        `Issue #17: 默认 hidden 模式下前台标签被抑制不占 key，后台标签仍收到 1 条 done（实得 A=${r17a.bag.notifications.length} B=${r17b.bag.notifications.length}）`);
+      ui17a.teardown();
+      ui17b.teardown();
+    }
+
+    // #17: needs-you 混合挂载（已挂 statusStore 标签不占 key，未挂标签仍可兜底）
+    {
+      const sharedStore = new Map();
+      const sharedLocalStorage = {
+        getItem: (k) => (sharedStore.has(k) ? sharedStore.get(k) : null),
+        setItem: (k, v) => { sharedStore.set(k, String(v)); },
+        removeItem: (k) => { sharedStore.delete(k); },
+      };
+      const rA = m1Reload({ bag: { pageFocus: false } });
+      const rB = m1Reload({ bag: { pageFocus: false } });
+      rA.context.window.localStorage = sharedLocalStorage;
+      rB.context.window.localStorage = sharedLocalStorage;
+      global.EventSource.instances.length = 0;
+      const uiA = m1Apply(rA, { extraRows: { NY17: { id: 'NY17', displayTitle: '需要你' } } });
+      const esA = rA.ES.instances.at(-1);
+      const cleanupsB = [];
+      const ctxB = {
+        get: () => undefined,
+        effect: (fn) => { const d = fn(); if (typeof d === 'function') cleanupsB.push(d); },
+      };
+      rB.bundle.apply(ctxB);
+      const esB = rB.ES.instances.at(-1);
+      const nyFrame = m1Frame('needs-you', 'NY17', '审批请求', { dedupeKey: 'xt-ny-1' });
+      esA.dispatch(nyFrame, 'pharos');
+      esB.dispatch(nyFrame, 'pharos');
+      await m1Wait(40);
+      m1a(rA.bag.notifications.length === 0 && rB.bag.notifications.length === 1,
+        `Issue #17: 已挂 statusStore 标签跳过 needs-you 不占 key，未挂标签仍兜底弹出 1 条（实得 A=${rA.bag.notifications.length} B=${rB.bag.notifications.length}）`);
+      uiA.teardown();
+      for (const d of cleanupsB) d();
+    }
+
+    // #17: 两个都可投递的后台标签共享 localStorage，消费同一帧只弹 1 条
     {
       const sharedStore = new Map();
       const sharedLocalStorage = {
@@ -3143,8 +3225,6 @@ if (!m1Ready) {
       const es17a = r17a.ES.instances.at(-1);
       const ui17b = m1Apply(r17b, { extraRows: { T17: { id: 'T17', displayTitle: '跨标签测试' } } });
       const es17b = r17b.ES.instances.at(-1);
-      r17a.context.window.__dshPharos.setConfig({ doneNotifyMode: 'always', minIntervalMs: 0 });
-      r17b.context.window.__dshPharos.setConfig({ doneNotifyMode: 'always', minIntervalMs: 0 });
       const dupFrame = m1Frame('error', 'T17', '同一个错误', { dedupeKey: 'xt-same-frame' });
       es17a.dispatch(dupFrame, 'pharos');
       es17b.dispatch(dupFrame, 'pharos');
