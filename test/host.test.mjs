@@ -154,7 +154,7 @@ const profileName = 'test';
 const profileDir = path.join(DSH_HOME, 'profiles', profileName);
 fs.mkdirSync(profileDir, { recursive: true });
 
-function setup({ dedupeMs, accountAlertCooldownMs, profileContext, config } = {}) {
+function setup({ dedupeMs, accountAlertCooldownMs, watchdogIntervalMs, hostNotifier, profileContext, config } = {}) {
   // 隔离：每个测试独立 store，落盘文件一律重置（避免前段配置——quietHours/apiToken/
   // jobEvents——泄漏到后段）
   try { fs.rmSync(path.join(profileDir, 'pharos.json'), { force: true }); } catch { /* */ }
@@ -170,6 +170,8 @@ function setup({ dedupeMs, accountAlertCooldownMs, profileContext, config } = {}
   const disposer = apply(ctx, {
     ...(dedupeMs !== undefined ? { dedupeMs } : {}),
     ...(accountAlertCooldownMs !== undefined ? { accountAlertCooldownMs } : {}),
+    ...(watchdogIntervalMs !== undefined ? { watchdogIntervalMs } : {}),
+    ...(hostNotifier !== undefined ? { hostNotifier } : {}),
   });
   materializeWebServer(ctx);
   return { ctx, fetchStub, disposer };
@@ -2762,6 +2764,316 @@ if (!stats) {
     && cFailBody.failures[0].error === 'HTTP 500',
   '#33 registerRoutes 的 /webhooks/failures 原样透传 listWebhookFailures');
   regDispose();
+}
+
+// ---- 42. workspace.js: sessionCwdOf / workspaceNameOf / resolveGitBranch ----
+{
+  const workspaceMod = await importFresh('lib/host/workspace.js');
+  assert(workspaceMod.sessionCwdOf({ header: { cwd: '/a/b' }, cwd: '/x' }) === '/a/b', 'workspace: sessionCwdOf 优先 header.cwd');
+  assert(workspaceMod.sessionCwdOf({ cwd: '/x' }) === '/x', 'workspace: sessionCwdOf 回退 session.cwd');
+  assert(workspaceMod.sessionCwdOf({ workspace: { cwd: '/w' } }) === '/w', 'workspace: sessionCwdOf 回退 workspace.cwd');
+  assert(workspaceMod.sessionCwdOf({}) === '', 'workspace: sessionCwdOf 缺失返回空串');
+  assert(workspaceMod.workspaceNameOf('/repo/dsh-pharos/') === 'dsh-pharos', 'workspace: workspaceNameOf POSIX 路径');
+  assert(workspaceMod.workspaceNameOf('C:\\work\\my-app\\') === 'my-app', 'workspace: workspaceNameOf Windows 路径');
+  assert(workspaceMod.workspaceNameOf('') === '', 'workspace: workspaceNameOf 空串');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pharos-ws-'));
+  try {
+    // 普通 repo 分支
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.git', 'HEAD'), 'ref: refs/heads/feat/demo\n');
+    const sub = path.join(repo, 'src', 'lib');
+    fs.mkdirSync(sub, { recursive: true });
+    workspaceMod.clearBranchCache();
+    assert(workspaceMod.resolveGitBranch(sub) === 'feat/demo', 'workspace: 从子目录向上解析 .git/HEAD 分支');
+
+    // detached HEAD
+    const detached = path.join(tmp, 'detached');
+    fs.mkdirSync(path.join(detached, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(detached, '.git', 'HEAD'), '0123456789abcdef0123456789abcdef01234567\n');
+    workspaceMod.clearBranchCache();
+    assert(workspaceMod.resolveGitBranch(detached) === '0123456', 'workspace: detached HEAD 返回 7 位短哈希');
+
+    // worktree `.git` 文件指针
+    const wt = path.join(tmp, 'wt');
+    const wtGit = path.join(tmp, 'wt-gitdir');
+    fs.mkdirSync(wt, { recursive: true });
+    fs.mkdirSync(wtGit, { recursive: true });
+    fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${wtGit}\n`);
+    fs.writeFileSync(path.join(wtGit, 'HEAD'), 'ref: refs/heads/main\n');
+    workspaceMod.clearBranchCache();
+    assert(workspaceMod.resolveGitBranch(wt) === 'main', 'workspace: 支持 worktree .git 文件');
+
+    // 非 git 目录
+    const plain = path.join(tmp, 'plain');
+    fs.mkdirSync(plain, { recursive: true });
+    workspaceMod.clearBranchCache();
+    assert(workspaceMod.resolveGitBranch(plain) === '', 'workspace: 非 git 目录返回空串');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// ---- 43. issue #59: watchdog.js 与 host 集成 ----
+{
+  const watchdogMod = await importFresh('lib/host/watchdog.js');
+  let now = 1000;
+  const alerts = [];
+  const cfg = {
+    watchdog: {
+      enabled: true, stallMs: 100, toolLoopThreshold: 3,
+      compactionLoopThreshold: 2, compactionWindowMs: 500, cooldownMs: 200,
+    },
+  };
+  const wd = watchdogMod.createWatchdog({
+    getConfig: () => cfg,
+    onAlert: (a) => alerts.push(a),
+    now: () => now,
+    checkIntervalMs: 0,
+  });
+  const sess = { id: 'WD-1', header: {} };
+  wd.onSessionEvent(sess, { type: 'turn/start' });
+
+  // 工具循环：不同参数重置计数，相同参数达到阈值触发告警
+  wd.onSessionEvent(sess, { type: 'tool/call', data: { toolName: 'bash', args: { cmd: 'a' } } });
+  wd.onSessionEvent(sess, { type: 'tool/call', data: { toolName: 'bash', args: { cmd: 'b' } } });
+  wd.onSessionEvent(sess, { type: 'tool/call', data: { toolName: 'bash', args: { cmd: 'b' } } });
+  assert(alerts.length === 0, '#59 不同参数不误报 tool-loop');
+  wd.onSessionEvent(sess, { type: 'tool/call', data: { toolName: 'bash', args: { cmd: 'b' } } });
+  assert(alerts.length === 1 && alerts[0].subtype === 'tool-loop' && alerts[0].count === 3,
+    '#59 连续 3 次相同工具与参数触发 tool-loop 告警');
+  // 冷却期内不重复触发
+  wd.onSessionEvent(sess, { type: 'tool/call', data: { toolName: 'bash', args: { cmd: 'b' } } });
+  assert(alerts.length === 1, '#59 tool-loop 冷却期内不重复告警');
+
+  // 压缩循环：窗口外丢弃，窗口内累计达阈值触发
+  now += 50;
+  wd.onSessionEvent(sess, { type: 'compaction/end' });
+  now += 600; // 超出 500ms 窗口
+  wd.onSessionEvent(sess, { type: 'compaction/end' });
+  assert(alerts.filter((a) => a.subtype === 'compaction-loop').length === 0, '#59 超出窗口的压缩不累计');
+  now += 100;
+  wd.onSessionEvent(sess, { type: 'context/compacted' });
+  assert(alerts.filter((a) => a.subtype === 'compaction-loop').length === 1, '#59 窗口内压缩达阈值触发 compaction-loop');
+
+  // stall：等待用户审批/提问期间暂停计时
+  wd.onInteractionWaiting('WD-1');
+  now += 500;
+  wd.scanStalls();
+  assert(alerts.filter((a) => a.subtype === 'stall').length === 0, '#59 等待用户审批/提问时暂停 stall 计时');
+
+  // 收到新事件后恢复活跃计时；超过 stallMs 触发告警
+  wd.onSessionEvent(sess, { type: 'assistant/message', data: {} });
+  now += 120;
+  wd.scanStalls();
+  assert(alerts.filter((a) => a.subtype === 'stall').length === 1, '#59 恢复后超时触发 stall 告警');
+
+  // turn/end 清理状态
+  wd.onSessionEvent(sess, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+  assert(wd.size() === 0, '#59 turn/end 清理活跃回合状态');
+  wd.dispose();
+
+  // host 集成：tool-loop 产出 kind='watchdog' 帧
+  const { ctx, disposer } = setup({ dedupeMs: 20, watchdogIntervalMs: 0 });
+  const got = [];
+  await putConfig(ctx, {
+    watchdog: { enabled: true, stallMs: 10000, toolLoopThreshold: 2, compactionLoopThreshold: 3, compactionWindowMs: 60000, cooldownMs: 5000 },
+  });
+  const sse = callApi(ctx, '/pharos/api/stream');
+  await wait(20);
+  const s = { id: 'WD-HOST', header: { cwd: '/work/demo' } };
+  fireSessionEvent(ctx, { type: 'turn/start', session: s });
+  fireSessionEvent(ctx, { type: 'tool/call', session: s, data: { toolName: 'read_file', args: { p: 'a' } } });
+  fireSessionEvent(ctx, { type: 'tool/call', session: s, data: { toolName: 'read_file', args: { p: 'a' } } });
+  await wait(30);
+  const chunks = sse.res.body.split('\n\n').filter((b) => b.includes('event: pharos'));
+  for (const c of chunks) {
+    const m = /data: (.+)/.exec(c);
+    if (m) got.push(JSON.parse(m[1]));
+  }
+  const wdFrame = got.find((f) => f.kind === 'watchdog');
+  assert(wdFrame && wdFrame.subtype === 'tool-loop' && wdFrame.severity === 'warn' && wdFrame.cwd === '/work/demo',
+    '#59 host 集成：tool-loop 发出 watchdog 帧并携带 cwd');
+  disposer();
+}
+
+// ---- 44. issue #60: routing.js + webhook 模板变量 + host 路由集成 ----
+{
+  const routingMod = await importFresh('lib/host/routing.js');
+  // eventToggles
+  assert(routingMod.evaluateRouting({ kind: 'done' }, { eventToggles: { done: false } }).desktop === false
+    && routingMod.evaluateRouting({ kind: 'done' }, { eventToggles: { done: false } }).allowWebhooks === false,
+  '#60 eventToggles.done=false 同时屏蔽桌面与 webhook');
+  assert(routingMod.evaluateRouting({ kind: 'agents' }, { eventToggles: { agents: false } }).desktop === true,
+    '#60 agents 元信息帧不受路由屏蔽');
+
+  // cwdPattern（子串、通配 *、Windows 反斜杠）
+  const rules = [
+    { id: 'r1', enabled: true, cwdPattern: 'C:\\work\\prod*', keyword: 'deploy', events: ['error'], action: 'webhooks-only', webhookIds: ['wh-ops'] },
+    { id: 'r2', enabled: true, cwdPattern: '/work/sandbox', action: 'mute' },
+    { id: 'r3', enabled: true, keyword: 'silent', action: 'desktop-only' },
+  ];
+  const d1 = routingMod.evaluateRouting({
+    kind: 'error', cwd: 'c:/work/prod-api', sessionTitle: 'Deploy failed', note: 'boom',
+  }, { routingRules: rules });
+  assert(d1.matchedRule === 'r1' && d1.desktop === false && d1.allowWebhooks === true && d1.webhookIds[0] === 'wh-ops',
+    '#60 规则命中：反斜杠归一 + 通配 + 关键词 + 事件 + webhooks-only + webhookIds');
+
+  const d2 = routingMod.evaluateRouting({ kind: 'done', cwd: '/work/sandbox/app' }, { routingRules: rules });
+  assert(d2.matchedRule === 'r2' && d2.desktop === false && d2.allowWebhooks === false,
+    '#60 mute 规则屏蔽桌面与 webhook');
+
+  const d3 = routingMod.evaluateRouting({ kind: 'done', sessionTitle: 'Silent task' }, { routingRules: rules });
+  assert(d3.matchedRule === 'r3' && d3.desktop === true && d3.allowWebhooks === false,
+    '#60 desktop-only 规则只放行桌面');
+
+  // webhook 模板变量 {cwd}/{branch}/{workspace}
+  const rendered = webhook.renderTemplate('{workspace}|{branch}|{cwd}|{kindLabel}', {
+    kind: 'watchdog', cwd: '/tmp/my-repo', branch: 'main', note: 'stalled',
+  });
+  assert(rendered === 'my-repo|main|/tmp/my-repo|看门狗告警',
+    `#60 webhook 模板渲染 {workspace}/{branch}/{cwd}/{kindLabel}（实得 ${rendered}）`);
+
+  // host 集成：按 routingRules 限定 webhook 目标 & 标记 desktopSuppressed
+  const { ctx, fetchStub, disposer } = setup({ dedupeMs: 20, watchdogIntervalMs: 0 });
+  const hits = [];
+  fetchStub.setImpl(async (url) => { hits.push(url); return { ok: true, status: 200, text: async () => '' }; });
+  await putConfig(ctx, {
+    webhooks: [
+      { id: 'wh-1', name: 'one', channel: 'generic', url: 'https://one.invalid/hook', secret: '', events: [], enabled: true },
+      { id: 'wh-2', name: 'two', channel: 'generic', url: 'https://two.invalid/hook', secret: '', events: [], enabled: true },
+    ],
+    routingRules: [
+      { id: 'only-wh2', enabled: true, cwdPattern: 'ops', action: 'webhooks-only', webhookIds: ['wh-2'] },
+    ],
+  });
+  const sse = callApi(ctx, '/pharos/api/stream');
+  await wait(20);
+  const s = { id: 'RT-1', header: { cwd: '/srv/ops-app' } };
+  fireSessionEvent(ctx, { type: 'turn/start', session: s });
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: s });
+  await wait(40);
+  assert(hits.length === 1 && hits[0] === 'https://two.invalid/hook',
+    `#60 host 路由仅向命中的 webhookIds 外发（实得 ${JSON.stringify(hits)}）`);
+  const framesGot = sse.res.body.split('\n\n')
+    .filter((b) => b.includes('event: pharos'))
+    .map((b) => JSON.parse(/data: (.+)/.exec(b)[1]));
+  const doneFrame = framesGot.find((f) => f.sessionId === 'RT-1' && f.kind === 'done');
+  assert(doneFrame && doneFrame.desktopSuppressed === true && doneFrame.cwd === '/srv/ops-app',
+    '#60 webhooks-only 规则给 SSE 帧打上 desktopSuppressed=true');
+  disposer();
+}
+
+// ---- 45. issue #61: host-notify.js 与 host 集成 ----
+{
+  const hnMod = await importFresh('lib/host/host-notify.js');
+  const calls = [];
+  const makeLaunch = () => (cmd, args, opts) => {
+    calls.push({ cmd, args, opts });
+    const child = new EventEmitter();
+    child.kill = () => {};
+    process.nextTick(() => child.emit('close', 0));
+    return child;
+  };
+
+  // darwin osascript argv 注入安全 + sound
+  const mac = hnMod.createHostNotifier({ platform: 'darwin', launch: makeLaunch() });
+  assert(mac.supported === true, '#61 darwin 支持 hostNotify');
+  const macRes = await mac.notify({ kind: 'done', sessionTitle: 'a"b', note: 'hello $(rm)' }, { sound: true });
+  assert(macRes.ok === true && calls[0].cmd === 'osascript' && calls[0].opts.shell === false
+    && calls[0].args.includes('sound name "default"') === false
+    && calls[0].args.some((a) => a.includes('sound name "default"'))
+    && calls[0].args[calls[0].args.length - 3] === '--'
+    && calls[0].args[calls[0].args.length - 2] === 'DSH Pharos · a"b'
+    && calls[0].args[calls[0].args.length - 1] === 'hello $(rm)',
+  '#61 macOS osascript 通过 argv 传入 title/body 且无 shell');
+
+  // linux notify-send -- + urgency（需桌面会话环境变量与可执行 notify-send）
+  calls.length = 0;
+  const linux = hnMod.createHostNotifier({ platform: 'linux', launch: makeLaunch(), env: { DISPLAY: ':0' }, hasBinary: () => true });
+  assert(linux.supported === true, '#61 linux（有桌面环境与 notify-send）支持 hostNotify');
+  const linuxRes = await linux.notify({ kind: 'error', sessionTitle: 'S1', note: '--bad-flag' });
+  assert(linuxRes.ok === true && calls[0].cmd === 'notify-send'
+    && calls[0].args.includes('--urgency=critical')
+    && calls[0].args[calls[0].args.length - 3] === '--'
+    && calls[0].args[calls[0].args.length - 1] === '--bad-flag',
+  '#61 Linux notify-send 使用 -- 分隔并对 error/urgent 标记 critical');
+
+  const linuxHeadless = hnMod.createHostNotifier({ platform: 'linux', launch: makeLaunch(), env: {}, hasBinary: () => true });
+  assert(linuxHeadless.supported === false, '#61 linux headless（无 DISPLAY/WAYLAND_DISPLAY/DBUS）hostNotify.supported=false');
+  const linuxNoBin = hnMod.createHostNotifier({ platform: 'linux', launch: makeLaunch(), env: { DISPLAY: ':0' }, hasBinary: () => false });
+  assert(linuxNoBin.supported === false, '#61 linux 缺 notify-send 时 hostNotify.supported=false');
+
+  // generic webhook 隐私保护：默认剥离 desktopSuppressed、cwd、branch
+  const sampleFrame = { id: 'f1', kind: 'done', sessionId: 's1', cwd: '/secret/path', branch: 'private-branch', desktopSuppressed: true };
+  const genDefault = webhook.buildWebhookRequest({ channel: 'generic', url: 'https://g.invalid/h', template: '' }, sampleFrame);
+  assert(!('desktopSuppressed' in genDefault.body) && !('cwd' in genDefault.body) && !('branch' in genDefault.body),
+    '#60 generic webhook 默认剥离 desktopSuppressed / cwd / branch');
+  const genTpl = webhook.buildWebhookRequest({ channel: 'generic', url: 'https://g.invalid/h', template: '{workspace}:{branch}' }, sampleFrame);
+  assert(genTpl.body.cwd === '/secret/path' && genTpl.body.branch === 'private-branch' && !('desktopSuppressed' in genTpl.body),
+    '#60 generic webhook 模板引用位置变量时保留 cwd / branch（仍剥离 desktopSuppressed）');
+  const genOptIn = webhook.buildWebhookRequest({ channel: 'generic', url: 'https://g.invalid/h', includeLocation: true }, sampleFrame);
+  assert(genOptIn.body.cwd === '/secret/path' && genOptIn.body.branch === 'private-branch' && !('desktopSuppressed' in genOptIn.body),
+    '#60 generic webhook includeLocation=true 时保留 cwd / branch');
+
+  // watchdog 真实运行时载荷形态（tool/call {name, input} 与 compaction/applied）
+  {
+    const watchdogMod = await importFresh('lib/host/watchdog.js');
+    const rtAlerts = [];
+    const rtWd = watchdogMod.createWatchdog({
+      getConfig: () => ({ watchdog: { enabled: true, stallMs: 0, toolLoopThreshold: 2, compactionLoopThreshold: 2, compactionWindowMs: 60000, cooldownMs: 0 } }),
+      onAlert: (a) => rtAlerts.push(a),
+      checkIntervalMs: 0,
+    });
+    const rs = { id: 'WD-RT', header: {} };
+    rtWd.onSessionEvent(rs, { type: 'turn/start' });
+    rtWd.onSessionEvent(rs, { type: 'tool/call', data: { name: 'Bash', input: { command: 'ls' } } });
+    rtWd.onSessionEvent(rs, { type: 'tool/call', data: { name: 'Bash', input: { command: 'ls' } } });
+    rtWd.onSessionEvent(rs, { type: 'compaction/applied' });
+    rtWd.onSessionEvent(rs, { type: 'compaction/applied' });
+    assert(rtAlerts.some((a) => a.subtype === 'tool-loop' && a.toolName === 'Bash')
+      && rtAlerts.some((a) => a.subtype === 'compaction-loop'),
+    '#59 watchdog 兼容真实 { name, input } tool/call 与 compaction/applied 载荷');
+    rtWd.dispose();
+  }
+
+  // win32 不支持
+  const win = hnMod.createHostNotifier({ platform: 'win32', launch: makeLaunch() });
+  assert(win.supported === false, '#61 win32 hostNotify.supported=false');
+  const winRes = await win.notify({ kind: 'done', note: 'x' });
+  assert(winRes.ok === false && winRes.skipped === true, '#61 win32 调用静默跳过');
+
+  // host 集成：hostNotify=true 时发送，子代理/免打扰/desktopSuppressed 时跳过
+  const notified = [];
+  const fakeNotifier = {
+    supported: true, platform: 'linux',
+    notify: async (frame, opts) => { notified.push({ frame, opts }); return { ok: true }; },
+  };
+  const { ctx, disposer } = setup({ dedupeMs: 20, watchdogIntervalMs: 0, hostNotifier: fakeNotifier });
+  const cfgRes = callApi(ctx, '/pharos/api/config');
+  await cfgRes.done;
+  const cfgBody = JSON.parse(cfgRes.res.body);
+  assert(cfgBody.hostNotifySupported === true && cfgBody.hostPlatform === 'linux',
+    '#61 GET /pharos/api/config 暴露 hostNotifySupported 与 hostPlatform');
+
+  await putConfig(ctx, { hostNotify: true, sound: true, subagentFilterMode: 'all' });
+  fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'HN-1', header: {} } });
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'HN-1', header: {} } });
+  // 子代理被过滤
+  fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'HN-SUB', header: { origin: 'subagent' } } });
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'HN-SUB', header: { origin: 'subagent' } } });
+  await wait(20);
+  assert(notified.length === 1 && notified[0].frame.sessionId === 'HN-1' && notified[0].opts.sound === true,
+    '#61 host 集成：正常会话触发 hostNotify，子代理被过滤');
+
+  // routing mute 阻止 hostNotify
+  await putConfig(ctx, { routingRules: [{ id: 'm', enabled: true, cwdPattern: 'quiet-dir', action: 'mute' }] });
+  fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'HN-2', header: { cwd: '/tmp/quiet-dir' } } });
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'HN-2', header: { cwd: '/tmp/quiet-dir' } } });
+  await wait(20);
+  assert(notified.length === 1, '#61 routing mute 阻止 hostNotify 触发');
+  disposer();
 }
 
 console.log(failed === 0
