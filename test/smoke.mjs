@@ -3266,6 +3266,73 @@ if (!m1Ready) {
       m1a(viewSrc.includes('allowPrivateWebhookUrls'), '#66 settings-view.js 包含 allowPrivateWebhookUrls 开关');
       m1a(viewSrc.includes('agentNotifyTool'), '#67 settings-view.js 包含 agentNotifyTool 开关');
     }
+
+    // Batch 2 (#23/#30/#31): settings-view pure functions, i18n key parity, ARIA & reduced-motion
+    {
+      const viewSrc = fs.readFileSync(new URL('../lib/settings-view.js', import.meta.url), 'utf8');
+      const viewSandbox = {
+        module: { exports: {} },
+        exports: {},
+        console,
+        setTimeout,
+        clearTimeout,
+        navigator: { language: 'zh-CN' },
+        document: { documentElement: { lang: 'zh-CN' } },
+      };
+      viewSandbox.exports = viewSandbox.module.exports;
+      viewSandbox.window = viewSandbox;
+      viewSandbox.globalThis = viewSandbox;
+      vm.runInNewContext(viewSrc, viewSandbox, { filename: 'settings-view.js' });
+      const internals = viewSandbox.module.exports._internals;
+      m1a(!!internals, '#23 settings-view.js 暴露 _internals 纯函数接口');
+      if (internals) {
+        const dc = internals.defaultConfig();
+        m1a(dc && dc.enabled === true && dc.language === 'auto' && Array.isArray(dc.webhooks),
+          '#23 defaultConfig 返回完整默认配置');
+        const merged = internals.mergeConfig(dc, { volume: 0.25, language: 'en' });
+        m1a(merged.volume === 0.25 && merged.language === 'en' && merged.enabled === true,
+          '#23 mergeConfig 合并补丁并保留默认项');
+        m1a(internals.templatePresetOf('') === 'concise', '#23 templatePresetOf 空模板默认 concise');
+        m1a(internals.templatePresetOf('custom {title}') === 'custom', '#23 templatePresetOf 识别自定义模板');
+        m1a(internals.migrateTemplate('custom {title}') === 'custom {title}', '#23 migrateTemplate 保留用户自定义模板');
+
+        const zhKeys = Object.keys(internals.STR.zh).sort();
+        const enKeys = Object.keys(internals.STR.en).sort();
+        m1a(zhKeys.join(',') === enKeys.join(','),
+          `#30 STR.zh 与 STR.en key 集合完全一致（zh=${zhKeys.length}, en=${enKeys.length}）`);
+        m1a(enKeys.every((k) => typeof internals.STR.en[k] === 'string' && internals.STR.en[k].length > 0),
+          '#30 STR.en 所有文案非空');
+        m1a(internals.resolveLang({ language: 'en' }) === 'en'
+          && internals.resolveLang({ language: 'zh' }) === 'zh'
+          && internals.resolveLang({ language: 'auto' }) === 'zh',
+          '#30 resolveLang 按 language / document.lang 判定');
+        m1a(internals.t('en', 'sectionBasic') === 'General' && internals.slotLabelOf('en') === 'Notifications',
+          '#30 t()/slotLabelOf() 英文模式返回英文文案');
+      }
+
+      // #31 ARIA 与 label htmlFor 静态断言
+      m1a(viewSrc.includes('role: notice.kind === "err" ? "alert" : "status"')
+        && viewSrc.includes('"aria-live": notice.kind === "err" ? "assertive" : "polite"')
+        && viewSrc.includes('role: "alert"'),
+        '#31 settings-view.js 包含 status/alert ARIA role 与 aria-live');
+      for (const id of ['pharos-volume', 'pharos-language', 'pharos-done-mode', 'pharos-min-interval', 'pharos-quiet-start', 'pharos-quiet-end', 'pharos-subagent-mode', 'pharos-token-mode']) {
+        m1a(viewSrc.includes(`htmlFor: "${id}"`), `#31 settings-view.js label 绑定 htmlFor=${id}`);
+      }
+
+      // #31 prefers-reduced-motion: 标题不闪烁（不创建定时器）
+      const r31 = m1Reload({ bag: { pageFocus: false } });
+      r31.context.window.matchMedia = () => ({ matches: true });
+      const origTitle = r31.context.document.title;
+      const ui31 = m1Apply(r31);
+      const es31 = r31.ES.instances.at(-1);
+      es31.dispatch(m1Frame('error', 'RM1', 'boom'), 'pharos');
+      const titleAfter = r31.context.document.title;
+      await m1Wait(600);
+      const titleLater = r31.context.document.title;
+      m1a(titleAfter === titleLater, '#31 prefers-reduced-motion 开启时标题不定时闪烁');
+      m1a(typeof origTitle === 'string', '#31 prefers-reduced-motion 测试保持标题类型有效');
+      ui31.teardown();
+    }
   }
 }
 
