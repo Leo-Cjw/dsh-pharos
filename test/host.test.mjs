@@ -947,13 +947,19 @@ if (webhook) {
     assert(ts === '1700000000', 'wecom timestamp 秒级');
     assert(r.body.msgtype === 'markdown', 'wecom 载荷 msgtype=markdown');
   }
-  // feishu：hmac sha256 base64 → body
+  // feishu：官方规范 key = `${timestamp}\n${secret}`、message = '' → hmac sha256 base64（#71）
   {
     const r = webhook.buildWebhookRequest({ channel: 'feishu', url: 'https://open.feishu.cn/open-apis/bot/v2/hook/x', secret: 'sk2' }, frame, { now });
     const b = r.body;
-    const expect = crypto.createHmac('sha256', 'sk2').update(`${b.timestamp}\nsk2`).digest('base64');
-    assert(b.sign === expect, 'feishu 加签 = hmac_sha256(ts\\nsecret) base64（独立复核）');
+    const expect = crypto.createHmac('sha256', `${b.timestamp}\nsk2`).update('').digest('base64');
+    assert(b.sign === expect, 'feishu 加签 = hmac_sha256(key=ts\\nsecret, msg="") base64（官方规范 #71）');
     assert(b.msg_type === 'text' && typeof b.content?.text === 'string', 'feishu 载荷 msg_type=text');
+    const vec = webhook.buildWebhookRequest({ channel: 'feishu', url: 'https://open.feishu.cn/open-apis/bot/v2/hook/x', secret: 'demo' }, frame, { now: 1599360473000 });
+    assert(vec.body.timestamp === '1599360473' && vec.body.sign === 'l1N0gAcBjdwBvGm1xMjOF0XSyaLRpR7tuO5dHfhAYc8=',
+      `#71 feishu 固定向量 (1599360473, demo) 匹配官方值（实得 ${vec.body.sign}）`);
+    const zhVec = webhook.buildWebhookRequest({ channel: 'feishu', url: 'https://open.feishu.cn/open-apis/bot/v2/hook/x', secret: '飞书密钥' }, frame, { now });
+    const zhExpect = crypto.createHmac('sha256', '1700000000\n飞书密钥').update('').digest('base64');
+    assert(zhVec.body.sign === zhExpect, '#71 feishu 含中文 secret 向量匹配官方公式');
   }
   // dingtalk：hmac base64 → query（毫秒时间戳）
   {
@@ -3548,6 +3554,258 @@ if (!stats) {
     await new Promise((resolve) => server.close(resolve));
     tmpStore.dispose();
   }
+}
+
+// ---- #70: 主开关 enabled=false 时所有 dispatch 路径均不外发 webhook ----
+{
+  const { ctx, fetchStub, disposer } = setup({ dedupeMs: 0, watchdogIntervalMs: 0, digestCheckIntervalMs: 0 });
+  try {
+    const registered = [];
+    const toolsCb = ctx.injects.get('tools');
+    if (typeof toolsCb === 'function') {
+      toolsCb({ tools: { register: (def) => { registered.push(def); return () => {}; } } });
+    }
+    fetchStub.reset();
+    fetchStub.setImpl(() => fetchStub.okJson({ ok: true }));
+    await putConfig(ctx, {
+      enabled: false,
+      webhooks: [{ id: 'w1', channel: 'generic', url: 'https://example.invalid/hook', enabled: true }],
+    });
+    const sse = callApi(ctx, '/pharos/api/stream', { waitEnd: false });
+    await wait(20);
+    // 1. session/event turn/start -> turn/end
+    fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'S70', header: { title: 'OffTest' } } });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'S70', header: { title: 'OffTest' } } });
+    // 2. POST /pharos/api/trigger
+    const tOff = await callApi(ctx, '/pharos/api/trigger', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: { title: 'T70', body: 'ping', sessionId: 'S70-off' },
+    }).done;
+    assert(tOff.state.status === 200, `#70 enabled=false trigger 返回 200（实得 ${tOff.state.status}）`);
+    // 3. pharos_notify tool
+    if (registered.length > 0) {
+      await registered[0].execute({ message: 'hi' }, { agent: { id: 'S70', session: { id: 'S70' } } });
+    }
+    // 4. POST /pharos/api/inbox/digest
+    await callApi(ctx, '/pharos/api/inbox/digest', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: {},
+    }).done;
+    await wait(50);
+    const receivedFrames = sseFrames(sse.res);
+    assert(fetchStub.calls.length === 0, `#70 enabled=false 时任何 dispatch 路径不外发 webhook（实得 ${fetchStub.calls.length} 次）`);
+    assert(receivedFrames.length >= 1, `#70 enabled=false 时 SSE 仍收到帧（实得 ${receivedFrames.length} 帧）`);
+
+    // 切换回 enabled: true 后恢复外发
+    fetchStub.reset();
+    fetchStub.setImpl(() => fetchStub.okJson({ ok: true }));
+    await putConfig(ctx, { enabled: true });
+    const tOn = await callApi(ctx, '/pharos/api/trigger', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: { title: 'T70-on', body: 'pong', sessionId: 'S70-on' },
+    }).done;
+    assert(tOn.state.status === 200, `#70 enabled=true trigger 返回 200（实得 ${tOn.state.status}）`);
+    await wait(50);
+    assert(fetchStub.calls.length === 1, `#70 enabled=true 后恢复 webhook 外发（实得 ${fetchStub.calls.length} 次）`);
+  } finally {
+    disposer();
+  }
+}
+
+// ---- #72: HTTP 2xx 业务错误识别（wecom / dingtalk / feishu / telegram） ----
+if (webhook) {
+  const f72 = { id: 'f72', kind: 'done', sessionId: 'S72', sessionTitle: 'Biz', note: 'ok', ts: 1700000000000 };
+  const pubLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  const makeJsonRes = (obj, onRead) => ({
+    ok: true,
+    status: 200,
+    text: async () => { onRead?.(); return JSON.stringify(obj); },
+  });
+
+  // WeCom 0 -> sent（只读一次 body）
+  {
+    let reads = 0;
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => makeJsonRes({ errcode: 0, errmsg: 'ok' }, () => { reads++; }),
+      lookupImpl: pubLookup,
+      maxRetries: 2, backoffMs: 1, timeoutMs: 500,
+    });
+    const res = await sender.send({ id: 'wc-ok', channel: 'wecom', url: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k' }, f72);
+    assert(res.status === 'sent' && res.attempts === 1 && reads === 1, `#72 wecom errcode=0 → sent 且只读一次 body（reads=${reads}）`);
+  }
+  // WeCom 93000 -> failed, no retry
+  {
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => makeJsonRes({ errcode: 93000, errmsg: 'invalid webhook url' }),
+      lookupImpl: pubLookup,
+      maxRetries: 3, backoffMs: 1, timeoutMs: 500,
+    });
+    const res = await sender.send({ id: 'wc-bad', channel: 'wecom', url: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k' }, f72);
+    assert(res.status === 'failed' && res.attempts === 1 && sender.listFailures()[0]?.error.includes('93000'),
+      `#72 wecom errcode=93000 → failed 不重试（attempts=${res.attempts}, err=${sender.listFailures()[0]?.error}）`);
+  }
+  // WeCom -1 (retryable) -> retries then succeeds
+  {
+    let calls = 0;
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => {
+        calls++;
+        return calls === 1
+          ? makeJsonRes({ errcode: -1, errmsg: 'system busy' })
+          : makeJsonRes({ errcode: 0, errmsg: 'ok' });
+      },
+      lookupImpl: pubLookup,
+      maxRetries: 3, backoffMs: 1, timeoutMs: 500,
+    });
+    const res = await sender.send({ id: 'wc-retry', channel: 'wecom', url: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k' }, f72);
+    assert(res.status === 'sent' && res.attempts === 2, `#72 wecom errcode=-1 可重试并成功（attempts=${res.attempts}）`);
+  }
+  // DingTalk 0 -> sent / 310000 -> failed no retry
+  {
+    const sOk = webhook.createWebhookSender({
+      fetchImpl: async () => makeJsonRes({ errcode: 0, errmsg: 'ok' }),
+      lookupImpl: pubLookup, maxRetries: 2, backoffMs: 1, timeoutMs: 500,
+    });
+    const rOk = await sOk.send({ id: 'dt-ok', channel: 'dingtalk', url: 'https://oapi.dingtalk.com/robot/send?access_token=a' }, f72);
+    assert(rOk.status === 'sent' && rOk.attempts === 1, '#72 dingtalk errcode=0 → sent');
+
+    const sBad = webhook.createWebhookSender({
+      fetchImpl: async () => makeJsonRes({ errcode: 310000, errmsg: 'sign not match' }),
+      lookupImpl: pubLookup, maxRetries: 3, backoffMs: 1, timeoutMs: 500,
+    });
+    const rBad = await sBad.send({ id: 'dt-bad', channel: 'dingtalk', url: 'https://oapi.dingtalk.com/robot/send?access_token=a' }, f72);
+    assert(rBad.status === 'failed' && rBad.attempts === 1 && sBad.listFailures()[0]?.error.includes('310000'),
+      '#72 dingtalk errcode=310000 → failed 不重试且含错误码');
+  }
+  // Feishu 0 -> sent / 19021 & 19024 -> failed no retry
+  {
+    const sOk = webhook.createWebhookSender({
+      fetchImpl: async () => makeJsonRes({ code: 0, msg: 'success' }),
+      lookupImpl: pubLookup, maxRetries: 2, backoffMs: 1, timeoutMs: 500,
+    });
+    const rOk = await sOk.send({ id: 'fs-ok', channel: 'feishu', url: 'https://open.feishu.cn/open-apis/bot/v2/hook/tok' }, f72);
+    assert(rOk.status === 'sent' && rOk.attempts === 1, '#72 feishu code=0 → sent');
+
+    for (const code of [19021, 19024]) {
+      const sBad = webhook.createWebhookSender({
+        fetchImpl: async () => makeJsonRes({ code, msg: 'bad config' }),
+        lookupImpl: pubLookup, maxRetries: 3, backoffMs: 1, timeoutMs: 500,
+      });
+      const rBad = await sBad.send({ id: `fs-${code}`, channel: 'feishu', url: 'https://open.feishu.cn/open-apis/bot/v2/hook/tok' }, f72);
+      assert(rBad.status === 'failed' && rBad.attempts === 1 && sBad.listFailures()[0]?.error.includes(String(code)),
+        `#72 feishu code=${code} → failed 不重试且含错误码`);
+    }
+  }
+  // Telegram ok:true -> sent / ok:false error_code:400 -> failed no retry
+  {
+    const sOk = webhook.createWebhookSender({
+      fetchImpl: async () => makeJsonRes({ ok: true, result: {} }),
+      lookupImpl: pubLookup, maxRetries: 2, backoffMs: 1, timeoutMs: 500,
+    });
+    const rOk = await sOk.send({ id: 'tg-ok', channel: 'telegram', url: 'https://api.telegram.org/bot123:SEC/sendMessage' }, f72);
+    assert(rOk.status === 'sent' && rOk.attempts === 1, '#72 telegram ok=true → sent');
+
+    const sBad = webhook.createWebhookSender({
+      fetchImpl: async () => makeJsonRes({ ok: false, error_code: 400, description: 'Bad Request' }),
+      lookupImpl: pubLookup, maxRetries: 3, backoffMs: 1, timeoutMs: 500,
+    });
+    const rBad = await sBad.send({ id: 'tg-bad', channel: 'telegram', url: 'https://api.telegram.org/bot123:SEC/sendMessage' }, f72);
+    assert(rBad.status === 'failed' && rBad.attempts === 1 && sBad.listFailures()[0]?.error.includes('400'),
+      '#72 telegram ok=false error_code=400 → failed 不重试且含错误码');
+  }
+}
+
+// ---- #75: 有上限流式读取响应体，超限取消 stream 并取消无用 2xx body ----
+if (webhook) {
+  const f75 = { id: 'f75', kind: 'done', sessionId: 'S75', sessionTitle: 'Big', note: 'big', ts: 1700000000000 };
+  const pubLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  {
+    let chunksPulled = 0;
+    let cancelled = false;
+    const chunkSize = 8 * 1024;
+    const totalChunks = 256; // 2MB
+    const bigStream = new ReadableStream({
+      pull(controller) {
+        if (chunksPulled >= totalChunks) { controller.close(); return; }
+        chunksPulled++;
+        controller.enqueue(new Uint8Array(chunkSize).fill(65));
+      },
+      cancel() { cancelled = true; },
+    });
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => ({ ok: false, status: 500, body: bigStream }),
+      lookupImpl: pubLookup,
+      maxRetries: 0, backoffMs: 1, timeoutMs: 500,
+    });
+    const res = await sender.send({ id: 'big-err', channel: 'generic', url: 'https://example.invalid/hook' }, f75);
+    assert(res.status === 'failed' && cancelled === true, `#75 2MB 500 响应触发 reader.cancel()（cancelled=${cancelled}）`);
+    assert(chunksPulled <= 3, `#75 达到 16KB 上限后停止拉取（chunksPulled=${chunksPulled}）`);
+    const errMsg = sender.listFailures()[0]?.error ?? '';
+    const detail = errMsg.replace(/^webhook generic HTTP 500:\s*/, '');
+    assert(detail.length <= 201, `#75 错误摘要 <= 200 字+省略号（len=${detail.length}）`);
+  }
+  {
+    let cancelled = false;
+    const okStream = new ReadableStream({
+      pull(controller) { controller.enqueue(new Uint8Array(16).fill(66)); },
+      cancel() { cancelled = true; },
+    });
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => ({ ok: true, status: 200, body: okStream }),
+      lookupImpl: pubLookup,
+      maxRetries: 0, backoffMs: 1, timeoutMs: 500,
+    });
+    const res = await sender.send({ id: 'ok-cancel', channel: 'generic', url: 'https://example.invalid/hook' }, f75);
+    assert(res.status === 'sent' && cancelled === true, `#75 generic 200 成功路径取消 res.body（cancelled=${cancelled}）`);
+  }
+}
+
+// ---- #76: sanitizeWebhookUrl 脱敏飞书 hook、Bark device key、ntfy topic ----
+if (webhook) {
+  assert(
+    webhook.sanitizeWebhookUrl('https://open.feishu.cn/open-apis/bot/v2/hook/SUPERSECRET-TOKEN', 'feishu')
+      === 'https://open.feishu.cn/open-apis/bot/v2/hook/***',
+    '#76 sanitizeWebhookUrl 脱敏飞书 hook token',
+  );
+  assert(
+    webhook.sanitizeWebhookUrl('https://api.day.app/SECRET_DEVICE_KEY', 'bark')
+      === 'https://api.day.app/***',
+    '#76 sanitizeWebhookUrl 脱敏 Bark device key',
+  );
+  assert(
+    webhook.sanitizeWebhookUrl('https://bark.example.com/SECRET_DEVICE_KEY/push', 'bark')
+      === 'https://bark.example.com/***',
+    '#76 sanitizeWebhookUrl 脱敏自建 Bark device key',
+  );
+  assert(
+    webhook.sanitizeWebhookUrl('https://ntfy.sh/SECRET_TOPIC', 'ntfy')
+      === 'https://ntfy.sh/***',
+    '#76 sanitizeWebhookUrl 脱敏 ntfy topic',
+  );
+  assert(
+    webhook.sanitizeWebhookUrl('https://ntfy.example.com/SECRET_TOPIC', 'ntfy')
+      === 'https://ntfy.example.com/***',
+    '#76 sanitizeWebhookUrl 脱敏自建 ntfy topic',
+  );
+  const f76 = { id: 'f76', kind: 'done', sessionId: 'S76', sessionTitle: 'Sec', note: 'sec', ts: 1700000000000 };
+  const sender76 = webhook.createWebhookSender({
+    fetchImpl: async () => ({ ok: false, status: 500, text: async () => 'err' }),
+    lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+    maxRetries: 0, backoffMs: 1, timeoutMs: 500,
+  });
+  await sender76.send({ id: 'fs', channel: 'feishu', url: 'https://open.feishu.cn/open-apis/bot/v2/hook/SUPERSECRET-TOKEN' }, f76);
+  await sender76.send({ id: 'bk', channel: 'bark', url: 'https://api.day.app/SECRET_DEVICE_KEY' }, f76);
+  await sender76.send({ id: 'nt', channel: 'ntfy', url: 'https://ntfy.sh/SECRET_TOPIC' }, f76);
+  const serialized = JSON.stringify(sender76.listFailures());
+  assert(
+    !serialized.includes('SUPERSECRET-TOKEN')
+      && !serialized.includes('SECRET_DEVICE_KEY')
+      && !serialized.includes('SECRET_TOPIC'),
+    '#76 失败缓冲不泄漏飞书 token / Bark key / ntfy topic',
+  );
 }
 
 console.log(failed === 0
