@@ -3254,6 +3254,18 @@ if (!m1Ready) {
         `Issue #21: client DEFAULT_CONFIG 与 host store.DEFAULT_CONFIG key 集合完全一致`);
       ui21.teardown();
     }
+
+    // Batch 1 (#65/#66/#67): inbox, slack/discord, awayDigest, allowPrivateWebhookUrls, agentNotifyTool
+    {
+      const viewSrc = fs.readFileSync(new URL('../lib/settings-view.js', import.meta.url), 'utf8');
+      m1a(viewSrc.includes('value: "slack"') && viewSrc.includes('value: "discord"'),
+        '#66 settings-view.js 包含 Slack 与 Discord webhook 渠道');
+      m1a(viewSrc.includes('"data-pharos-section": "inbox"'),
+        '#65 settings-view.js 包含通知收件箱卡片');
+      m1a(viewSrc.includes('awayDigest'), '#65 settings-view.js 包含 awayDigest 开关');
+      m1a(viewSrc.includes('allowPrivateWebhookUrls'), '#66 settings-view.js 包含 allowPrivateWebhookUrls 开关');
+      m1a(viewSrc.includes('agentNotifyTool'), '#67 settings-view.js 包含 agentNotifyTool 开关');
+    }
   }
 }
 
