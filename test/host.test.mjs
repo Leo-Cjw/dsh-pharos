@@ -2036,6 +2036,7 @@ if (!stats) {
   fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
   await putConfig(ctx, {
     skipSubagents: true,
+    language: 'zh',
     webhooks: [
       { name: 'ny-only', channel: 'generic', url: 'https://x.invalid/ny', secret: '', events: ['needs-you'], enabled: true },
       { name: 'done-only', channel: 'generic', url: 'https://x.invalid/done', secret: '', events: ['done'], enabled: true },
@@ -3530,11 +3531,17 @@ if (!stats) {
     const r403 = await httpReq(`${base}/pharos/api/inbox`, { method: 'DELETE', headers: { origin: 'https://evil.example' } });
     assert(r403.status === 403, `#23 HTTP DELETE /inbox 跨源 Origin 返回 403（实得 ${r403.status}）`);
 
-    // English {kindLabel} (PR #69 review P1-1)
+    // English {kindLabel} & language: 'auto' (PR #69 review P1-1 / re-review #3)
     assert(webhook.renderTemplate('{kindLabel}', { kind: 'done' }, { language: 'en' }) === 'Done'
       && webhook.renderTemplate('{kindLabel}', { kind: 'error' }, { language: 'en' }) === 'Error'
       && webhook.renderTemplate('{kindLabel}', { kind: 'done' }) === '完成',
     '#30 webhook renderTemplate 支持英文 {kindLabel} 并默认中文');
+    assert(webhook.resolveWebhookLanguage('auto', { LANG: 'en_US.UTF-8' }) === 'en'
+      && webhook.resolveWebhookLanguage('auto', { LANG: 'ja_JP.UTF-8' }) === 'en'
+      && webhook.resolveWebhookLanguage('auto', { LANG: 'zh_CN.UTF-8' }) === 'zh'
+      && webhook.renderTemplate('{kindLabel}', { kind: 'done' }, { language: 'auto', env: { LANG: 'en_US.UTF-8' } }) === 'Done'
+      && webhook.renderTemplate('{kindLabel}', { kind: 'done' }, { language: 'auto', env: { LANG: 'zh_CN.UTF-8' } }) === '完成',
+    '#30 resolveWebhookLanguage 正确解析 auto 与系统 locale');
   } finally {
     disposeRoutes();
     server.closeAllConnections?.();

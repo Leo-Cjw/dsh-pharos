@@ -3337,13 +3337,18 @@ if (!m1Ready) {
         };
         const enTree = internals.PharosSettingsView();
         // 重新渲染带 hostState='ok' + webhook 行（含 custom 模板 textarea）以覆盖全部区块
+        // 严格对齐 PharosSettingsView 的 useState 调用顺序：
+        // 0: cfg, 1: webhooks, 2: hostState, 3: notice, 4: saving, 5: debugLines, 6: tokenMode, 7: tokenDraft, 8: webhookFailures
         const useStateOverrides = [
           { ...dc, language: 'en', routingRules: [{ id: 'r1', name: 'Rule1', enabled: true, cwdPattern: '/work', keyword: 'err', events: ['done'], action: 'webhooks-only', webhookIds: ['wh1'] }], watchdog: { ...dc.watchdog, enabled: true } },
           [{ _key: 'k1', id: 'wh1', name: 'Team', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '', events: [], enabled: true, template: 'custom {title}', _secretDirty: false }],
-          [], // webhookFailures
           'ok', // hostState
+          { key: 'noticeDigestSuppressed', vars: { reason: 'quiet-hours' }, kind: 'err' }, // notice
           false, // saving
-          { kind: 'ok', text: '已保存 12:00' }, // notice (验证中文动态提示在英文下也被翻译)
+          [], // debugLines
+          'keep', // tokenMode
+          '', // tokenDraft
+          [], // webhookFailures
         ];
         let hookIdx = 0;
         reactMock.useState = (init) => {
@@ -3353,6 +3358,7 @@ if (!m1Ready) {
         };
         const fullTree = internals.PharosSettingsView();
         const cjkHits = [];
+        const rawKeyHits = [];
         const labelForSet = new Set();
         const controls = [];
         let liveRegions = 0;
@@ -3363,6 +3369,7 @@ if (!m1Ready) {
             const s = String(node);
             textChunks.push(s);
             if (/[\u4e00-\u9fff]/.test(s) && s !== '中文') cjkHits.push(s);
+            if (/^(test|ev|ch|act)_[a-z_]+$/.test(s)) rawKeyHits.push(s);
             return;
           }
           if (Array.isArray(node)) { node.forEach(walk); return; }
@@ -3385,6 +3392,13 @@ if (!m1Ready) {
         const allText = textChunks.join(' ');
         m1a(enTree !== null && cjkHits.length === 0,
           `#30 English 模式完整渲染树零中文残留（hits=${JSON.stringify(cjkHits.slice(0, 5))}）`);
+        m1a(rawKeyHits.length === 0,
+          `#30 渲染树无原始 i18n key 泄漏（rawKeys=${JSON.stringify(rawKeyHits)}）`);
+        m1a(allText.includes('Host online'), '#30 渲染树真实处于 hostState=ok（包含 "Host online"）');
+        m1a(allText.includes('Digest suppressed; unread kept (reason: quiet-hours).'),
+          '#30 结构化 notice 在英文模式下输出完整真实译文（而非通用 Save failed）');
+        m1a(allText.includes('Test: Needs you') && allText.includes('Test: Workflow'),
+          '#30 TEST_KINDS 含 Test: Needs you 与 Test: Workflow 译文');
         for (const h of ['General', 'Timing', 'Quiet hours', 'Filters', 'Webhooks', 'Inbox', 'Advanced', 'Test']) {
           m1a(allText.includes(h), `#30 English 模式包含标题 "${h}"`);
         }
