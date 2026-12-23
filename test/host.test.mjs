@@ -1041,6 +1041,7 @@ if (webhook) {
     { name: 'disabled', channel: 'generic', url: 'https://x.invalid/dis', secret: '', events: [], enabled: false },
   ] });
   fetchStub.reset();
+  fetchStub.setImpl(() => fetchStub.okJson({ ok: true }));
   fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'S1' } });
   await wait(80);
   assert(fetchStub.calls.length === 0, 'events=[error] 不推 done；enabled=false 不推');
@@ -1054,6 +1055,7 @@ if (webhook) {
   // 关闭 skipSubagents → 推
   await putConfig(ctx, { skipSubagents: false });
   fetchStub.reset();
+  fetchStub.setImpl(() => fetchStub.okJson({ ok: true }));
   fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error' }, session: { id: 'SUB2', header: { origin: 'subagent' } } });
   await wait(80);
   assert(fetchStub.calls.length === 1, 'skipSubagents=false 子代理帧推 webhook');
