@@ -154,7 +154,7 @@ const profileName = 'test';
 const profileDir = path.join(DSH_HOME, 'profiles', profileName);
 fs.mkdirSync(profileDir, { recursive: true });
 
-function setup({ dedupeMs, accountAlertCooldownMs, watchdogIntervalMs, hostNotifier, profileContext, config } = {}) {
+function setup({ dedupeMs, accountAlertCooldownMs, watchdogIntervalMs, hostNotifier, webhookLookup, profileContext, config } = {}) {
   // 隔离：每个测试独立 store，落盘文件一律重置（避免前段配置——quietHours/apiToken/
   // jobEvents——泄漏到后段）
   try { fs.rmSync(path.join(profileDir, 'pharos.json'), { force: true }); } catch { /* */ }
@@ -172,6 +172,7 @@ function setup({ dedupeMs, accountAlertCooldownMs, watchdogIntervalMs, hostNotif
     ...(accountAlertCooldownMs !== undefined ? { accountAlertCooldownMs } : {}),
     ...(watchdogIntervalMs !== undefined ? { watchdogIntervalMs } : {}),
     ...(hostNotifier !== undefined ? { hostNotifier } : {}),
+    webhookLookup: webhookLookup ?? (async () => [{ address: '93.184.216.34', family: 4 }]),
   });
   materializeWebServer(ctx);
   return { ctx, fetchStub, disposer };
@@ -985,6 +986,7 @@ if (webhook) {
     let fail = true;
     const sender = webhook.createWebhookSender({
       fetchImpl: async (url, opts) => { timings.push(Date.now()); if (fail) { fail = !(timings.length === 3); throw new Error('boom'); } return { ok: true, status: 200, text: async () => '', json: async () => ({}) }; },
+      lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
       maxRetries: 3, backoffMs: 20, timeoutMs: 500,
     });
     const out = await sender.send({ channel: 'generic', url: 'https://x/h' }, frame, {});
@@ -996,6 +998,7 @@ if (webhook) {
   {
     const sender = webhook.createWebhookSender({
       fetchImpl: async () => { throw new Error('down'); },
+      lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
       maxRetries: 0, backoffMs: 1, timeoutMs: 100, ringSize: 50,
     });
     for (let i = 0; i < 55; i++) {
@@ -1038,6 +1041,7 @@ if (webhook) {
     { name: 'disabled', channel: 'generic', url: 'https://x.invalid/dis', secret: '', events: [], enabled: false },
   ] });
   fetchStub.reset();
+  fetchStub.setImpl(() => fetchStub.okJson({ ok: true }));
   fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'S1' } });
   await wait(80);
   assert(fetchStub.calls.length === 0, 'events=[error] 不推 done；enabled=false 不推');
@@ -1051,6 +1055,7 @@ if (webhook) {
   // 关闭 skipSubagents → 推
   await putConfig(ctx, { skipSubagents: false });
   fetchStub.reset();
+  fetchStub.setImpl(() => fetchStub.okJson({ ok: true }));
   fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error' }, session: { id: 'SUB2', header: { origin: 'subagent' } } });
   await wait(80);
   assert(fetchStub.calls.length === 1, 'skipSubagents=false 子代理帧推 webhook');
@@ -1626,7 +1631,7 @@ if (!stats) {
   // 21c. workflowLog 开启 → log 帧带 silent，且 webhook 零次 send
   const c = setup({ config: { workflowEvents: true, workflowLog: true } });
   assert(c.ctx.handlers.has('workflow/log'), 'workflowLog 开启 → 已订阅 workflow/log');
-  await putConfig(c.ctx, { webhooks: [{ name: 'w', channel: 'generic', url: 'http://127.0.0.1:9/x', enabled: true, events: [] }] });
+  await putConfig(c.ctx, { webhooks: [{ name: 'w', channel: 'generic', url: 'https://workflow.invalid/x', enabled: true, events: [] }] });
   const { res: cRes, done: cDone } = openStream(c.ctx);
   await cDone;
   c.ctx.handlers.get('workflow/log')({ id: 'RUN-3', meta: { name: 'W' } }, '旁白一行');
@@ -2299,6 +2304,7 @@ if (!stats) {
   const senderCalls = [];
   const sender = webhook.createWebhookSender({
     fetchImpl: async (url, opts) => { senderCalls.push({ url, opts }); return { ok: true, status: 200, text: async () => '' }; },
+    lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
     maxRetries: 0,
   });
   const rBlocked = await sender.send({ channel: 'generic', url: 'https://x.invalid/s' }, sf, { config: { ...quietCfg, scheduleBypassQuietHours: false }, now: quietNow });
@@ -2671,6 +2677,7 @@ if (!stats) {
   let sentBody = null;
   const sender = webhook.createWebhookSender({
     fetchImpl: async (_url, init) => { sentBody = init.body; return { ok: true, status: 200, text: async () => 'ok' }; },
+    lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
     maxRetries: 0,
   });
   await sender.send({ channel: 'ntfy', url: 'https://ntfy.sh/pharos-topic' }, sampleDone, {});
@@ -3108,6 +3115,320 @@ if (!stats) {
   assert(framesGot.filter((f) => f.kind === 'done').length === 0,
     '#36 无归属 agent/status idle 静默不产 done 帧');
   disposer();
+}
+
+// ---- 47. issue #65：通知收件箱与离开摘要 ----
+{
+  const { createInbox } = await import('../lib/host/inbox.js');
+  const box = createInbox({ maxSize: 3 });
+  assert(box.record({ id: 'a', kind: 'agents', note: 'skip' }) === null, '#65 inbox 忽略 agents 帧');
+  assert(box.record({ id: 's', kind: 'workflow', silent: true, note: 'skip' }) === null, '#65 inbox 忽略 silent 帧');
+  box.record({ id: '1', kind: 'done', sessionTitle: 'S1', note: 'n1', ts: 100 });
+  box.record({ id: '2', kind: 'error', sessionTitle: 'S2', note: 'n2', ts: 200 }, { suppressedReason: 'quiet-hours' });
+  box.record({ id: '3', kind: 'needs-you', sessionTitle: 'S3', note: 'n3', ts: 300 }, { suppressedReason: 'quiet-hours' });
+  box.record({ id: '4', kind: 'limit', sessionTitle: 'S4', note: 'n4', ts: 400 });
+  const listed = box.list();
+  assert(listed.items.length === 3 && listed.items[0].id === '4' && listed.items[2].id === '2',
+    `#65 inbox 按 maxSize=3 淘汰最旧项并倒序返回（实得 ${listed.items.map((x) => x.id).join(',')}）`);
+  assert(listed.unreadCount === 3, `#65 inbox 初始 unreadCount=3（实得 ${listed.unreadCount}）`);
+  const qDigest = box.buildDigest({ unreadOnly: true, suppressedReason: 'quiet-hours' });
+  assert(qDigest.count === 2 && qDigest.summary.includes('离开期间共 2 条通知'),
+    `#65 inbox buildDigest 按 suppressedReason 筛选（实得 count=${qDigest.count}）`);
+  box.markRead(['2']);
+  assert(box.list().unreadCount === 2, '#65 inbox markRead([id]) 标记单条');
+  box.markRead('all');
+  assert(box.list().unreadCount === 0, '#65 inbox markRead(all) 全部已读');
+  box.clear();
+  assert(box.list().items.length === 0 && box.list().unreadCount === 0, '#65 inbox clear() 清空');
+
+  // 路由与集成
+  assert(routes.pharosRouteAuth({ url: '/pharos/api/inbox' }) === 'required', '#65 /inbox 默认 required 鉴权');
+  const { ctx, disposer } = setup({ dedupeMs: 0, watchdogIntervalMs: 0, digestCheckIntervalMs: 0 });
+  const sse = callApi(ctx, '/pharos/api/stream', { waitEnd: false });
+  await wait(20);
+  fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'IB-1', header: { title: 'Inbox Test' } } });
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'IB-1', header: { title: 'Inbox Test' } } });
+  await wait(20);
+  const g1 = await callApi(ctx, '/pharos/api/inbox').done;
+  const g1Body = JSON.parse(g1.body);
+  assert(g1.state.status === 200 && g1Body.items.length === 1 && g1Body.unreadCount === 1,
+    `#65 GET /pharos/api/inbox 返回 1 条未读（status=${g1.state.status}, unread=${g1Body.unreadCount}）`);
+  const r1 = await callApi(ctx, '/pharos/api/inbox/read', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ids: 'all' }),
+  }).done;
+  assert(r1.state.status === 200 && JSON.parse(r1.body).unreadCount === 0, '#65 POST /inbox/read 全部已读');
+  fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'IB-2', header: { title: 'Digest Test' } } });
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'IB-2', header: { title: 'Digest Test' } } });
+  await wait(20);
+  const d1 = await callApi(ctx, '/pharos/api/inbox/digest', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  }).done;
+  const d1Body = JSON.parse(d1.body);
+  await wait(20);
+  assert(d1.state.status === 200 && d1Body.ok === true && d1Body.delivered === true && d1Body.count === 1 && d1Body.summary.includes('离开期间共 1 条通知'),
+    `#65 POST /inbox/digest 生成摘要并标记已读（实得 ${JSON.stringify(d1Body)}）`);
+  const digestFrames = sseFrames(sse.res).filter((f) => f.kind === 'remote' && f.subtype === 'digest');
+  assert(digestFrames.length === 1, `#65 digest 通过 SSE 广播（实得 ${digestFrames.length} 帧）`);
+  const g2 = JSON.parse((await callApi(ctx, '/pharos/api/inbox').done).body);
+  assert(g2.unreadCount === 0, `#65 digest 后匹配项已标已读（实得 unread=${g2.unreadCount}）`);
+
+  // #65 PR#68 review #4: /inbox/digest 缺 JSON 头 400 + 跨源 Origin 403
+  const dNoJson = await callApi(ctx, '/pharos/api/inbox/digest', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: 'x=1',
+  }).done;
+  assert(dNoJson.state.status === 400, `#65 POST /inbox/digest 缺 application/json 返回 400（实得 ${dNoJson.state.status}）`);
+  const dCrossOrigin = await callApi(ctx, '/pharos/api/inbox/digest', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'https://evil.example' },
+    body: '{}',
+  }).done;
+  assert(dCrossOrigin.state.status === 403, `#65 POST /inbox/digest 跨源 Origin 返回 403（实得 ${dCrossOrigin.state.status}）`);
+  const delCrossOrigin = await callApi(ctx, '/pharos/api/inbox', {
+    method: 'DELETE',
+    headers: { origin: 'https://evil.example' },
+  }).done;
+  assert(delCrossOrigin.state.status === 403, `#65 DELETE /inbox 跨源 Origin 返回 403（实得 ${delCrossOrigin.state.status}）`);
+
+  // #65 PR#68 review #2: 静默/抑制时摘要不标记未读为已读
+  fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'IB-3', header: { title: 'Suppressed Digest' } } });
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'IB-3', header: { title: 'Suppressed Digest' } } });
+  await wait(20);
+  await putConfig(ctx, { eventToggles: { remote: false } });
+  const dSuppressed = JSON.parse((await callApi(ctx, '/pharos/api/inbox/digest', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  }).done).body);
+  assert(dSuppressed.delivered === false && dSuppressed.reason === 'event-disabled' && dSuppressed.count === 1,
+    `#65 被抑制摘要返回 delivered=false 与 reason（实得 ${JSON.stringify(dSuppressed)}）`);
+  const gAfterSuppressed = JSON.parse((await callApi(ctx, '/pharos/api/inbox').done).body);
+  assert(gAfterSuppressed.unreadCount === 1,
+    `#65 被抑制摘要保留未读不误标已读（实得 unread=${gAfterSuppressed.unreadCount}）`);
+
+  const del = await callApi(ctx, '/pharos/api/inbox', { method: 'DELETE' }).done;
+  assert(del.state.status === 200 && JSON.parse(del.body).unreadCount === 0, '#65 DELETE /inbox 清空');
+  const g3 = JSON.parse((await callApi(ctx, '/pharos/api/inbox').done).body);
+  assert(g3.items.length === 0, '#65 清空后 GET /inbox 为空');
+  disposer();
+}
+
+// ---- 48. issue #66：Slack / Discord 适配器与 Webhook URL SSRF 校验 ----
+{
+  const v = webhook.validateWebhookUrl;
+  assert(v('https://hooks.slack.com/services/T/B/X').ok === true, '#66 允许公网 https webhook URL');
+  assert(v('http://example.com/hook').ok === true, '#66 允许公网 http webhook URL');
+  assert(v('').ok === false && v('not-a-url').ok === false, '#66 拒绝空与非法 URL');
+  assert(v('file:///etc/passwd').ok === false && v('ftp://example.com/a').ok === false, '#66 拒绝非 http(s) 协议');
+  for (const meta of [
+    'http://169.254.169.254/latest/meta-data',
+    'http://100.100.100.200/latest/meta-data/',
+    'http://[fe80::1]/x',
+    'http://metadata.google.internal/',
+    'http://[fd00:ec2::254]/',
+  ]) {
+    assert(v(meta, { allowPrivate: false }).ok === false && v(meta, { allowPrivate: true }).ok === false,
+      `#66 恒拦云元数据/link-local 地址: ${meta}`);
+  }
+  for (const priv of [
+    'http://127.0.0.1:8080/hook', 'http://localhost:8080/hook',
+    'http://192.168.1.5/hook', 'http://10.0.0.1/hook',
+    'http://[::1]:8080/hook', 'http://[::ffff:127.0.0.1]/hook',
+  ]) {
+    assert(v(priv, { allowPrivate: false }).ok === false, `#66 默认拦截内网/回环: ${priv}`);
+    assert(v(priv, { allowPrivate: true }).ok === true, `#66 allowPrivate=true 放行内网/回环: ${priv}`);
+  }
+
+  // PR#68 review #3: Slack mrkdwn 转义 & Discord allowed_mentions / @everyone/@here 中和
+  const slackReq = webhook.buildWebhookRequest(
+    { channel: 'slack', url: 'https://hooks.slack.com/services/T/B/X', secret: 's-tok', template: '{note}' },
+    { kind: 'done', sessionTitle: '<!channel> & A', note: '<@U123> <https://evil.example|click>' },
+  );
+  assert(slackReq.headers.authorization === 'Bearer s-tok'
+    && slackReq.body.text === '*&lt;!channel&gt; &amp; A*\n&lt;@U123&gt; &lt;https://evil.example|click&gt;',
+  `#66 Slack 载荷转义 mrkdwn 与 Bearer 头正确（实得 ${JSON.stringify(slackReq.body)}）`);
+
+  const discordReq = webhook.buildWebhookRequest(
+    { channel: 'discord', url: 'https://discord.com/api/webhooks/1/2', secret: 'd-tok', template: '{note}' },
+    { kind: 'error', sessionTitle: 'Beta @here', note: '@everyone ' + 'x'.repeat(2100) },
+  );
+  assert(discordReq.headers.authorization === 'Bearer d-tok'
+    && discordReq.body.content.startsWith('**Beta @\u200bhere**\n@\u200beveryone ')
+    && discordReq.body.content.length <= 2000
+    && Array.isArray(discordReq.body.allowed_mentions?.parse)
+    && discordReq.body.allowed_mentions.parse.length === 0,
+  `#66 Discord 载荷中和提及、禁 allowed_mentions 且截断到 <=2000（实得 len=${discordReq.body.content.length}）`);
+
+  const stubFetch = makeFetchStub();
+  stubFetch.setImpl(() => stubFetch.okJson({ ok: true }));
+  const sender = webhook.createWebhookSender({ fetchImpl: stubFetch, maxRetries: 2, backoffMs: 1 });
+  const blocked = await sender.send(
+    { channel: 'generic', url: 'http://127.0.0.1:9/hook' },
+    { id: 'f1', kind: 'done', sessionId: 'S1' },
+    { config: { allowPrivateWebhookUrls: false } },
+  );
+  assert(blocked.status === 'failed' && blocked.attempts === 0 && stubFetch.calls.length === 0 && sender.listFailures().length === 1,
+    '#66 默认拦截回环 webhook 且不重试、不调 fetch、入失败缓冲');
+  const allowed = await sender.send(
+    { channel: 'generic', url: 'http://127.0.0.1:9/hook' },
+    { id: 'f2', kind: 'done', sessionId: 'S1' },
+    { config: { allowPrivateWebhookUrls: true } },
+  );
+  assert(allowed.status === 'sent' && stubFetch.calls.length === 1,
+    '#66 allowPrivateWebhookUrls=true 时正常放行并发送');
+
+  // PR#68 review #1: DNS 解析到内网/元数据拦截 + 禁止 3xx 重定向
+  const dnsFetch = makeFetchStub();
+  dnsFetch.setImpl(() => dnsFetch.okJson({ ok: true }));
+  const dnsPrivateSender = webhook.createWebhookSender({
+    fetchImpl: dnsFetch,
+    lookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
+    maxRetries: 2, backoffMs: 1,
+  });
+  const dnsBlocked = await dnsPrivateSender.send(
+    { channel: 'generic', url: 'http://127.0.0.1.nip.io/hook' },
+    { id: 'f-dns-1', kind: 'done', sessionId: 'S1' },
+    { config: { allowPrivateWebhookUrls: false } },
+  );
+  assert(dnsBlocked.status === 'failed' && dnsBlocked.attempts === 0 && dnsFetch.calls.length === 0,
+    '#66 DNS 解析到 127.0.0.1 时拦截且不调 fetch');
+
+  const dnsMetaSender = webhook.createWebhookSender({
+    fetchImpl: dnsFetch,
+    lookupImpl: async () => [{ address: '169.254.169.254', family: 4 }],
+    maxRetries: 0, backoffMs: 1,
+  });
+  const metaBlocked = await dnsMetaSender.send(
+    { channel: 'generic', url: 'http://meta.evil.example/hook' },
+    { id: 'f-dns-2', kind: 'done', sessionId: 'S1' },
+    { config: { allowPrivateWebhookUrls: true } },
+  );
+  assert(metaBlocked.status === 'failed' && metaBlocked.attempts === 0 && dnsFetch.calls.length === 0,
+    '#66 allowPrivate=true 时 DNS 解析到云元数据仍拦截');
+
+  const dnsErrSender = webhook.createWebhookSender({
+    fetchImpl: dnsFetch,
+    lookupImpl: async () => { throw new Error('ENOTFOUND'); },
+    maxRetries: 0, backoffMs: 1,
+  });
+  const dnsErrOut = await dnsErrSender.send(
+    { channel: 'generic', url: 'http://missing.evil.example/hook' },
+    { id: 'f-dns-3', kind: 'done', sessionId: 'S1' },
+    {},
+  );
+  assert(dnsErrOut.status === 'failed' && dnsErrOut.attempts === 0 && dnsFetch.calls.length === 0,
+    '#66 DNS 解析失败直接拦截且不重试');
+
+  const redirectFetch = makeFetchStub();
+  redirectFetch.setImpl(() => ({ ok: false, status: 302, text: async () => 'found' }));
+  const redirectSender = webhook.createWebhookSender({
+    fetchImpl: redirectFetch,
+    lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+    maxRetries: 2, backoffMs: 1,
+  });
+  const redOut = await redirectSender.send(
+    { id: 'wh-red', channel: 'slack', url: 'https://hooks.slack.com/services/T1/B2/SECRET?foo=bar' },
+    { id: 'f-red', kind: 'done', sessionId: 'S1' },
+    {},
+  );
+  assert(redOut.status === 'failed' && redOut.attempts === 1 && redirectFetch.calls[0].opts.redirect === 'error',
+    `#66 fetch 显式 redirect=error 且 302 立即中止不重试（attempts=${redOut.attempts}）`);
+
+  // PR#68 review #8: 失败缓冲脱敏 URL（不泄漏 Slack/Discord/Telegram token 与 query）
+  const fEntry = redirectSender.listFailures()[0];
+  assert(fEntry.webhookId === 'wh-red' && fEntry.url === 'https://hooks.slack.com/services/***?***',
+    `#66 失败缓冲记录 webhookId 且脱敏 Slack URL（实得 ${JSON.stringify(fEntry.url)}）`);
+  assert(webhook.sanitizeWebhookUrl('https://discord.com/api/webhooks/123/secretTok?wait=true') === 'https://discord.com/api/webhooks/123/***?***',
+    '#66 sanitizeWebhookUrl 脱敏 Discord webhook token 与 query');
+  assert(webhook.sanitizeWebhookUrl('https://api.telegram.org/bot123:SECRET/sendMessage') === 'https://api.telegram.org/bot***/sendMessage',
+    '#66 sanitizeWebhookUrl 脱敏 Telegram bot token');
+}
+
+// ---- 49. issue #67：智能体主动通知工具 pharos_notify ----
+{
+  const { createPharosNotifyTool } = await import('../lib/host/agent-tool.js');
+  let clock = 1000;
+  let enabled = true;
+  const dispatched = [];
+  const tool = createPharosNotifyTool({
+    getConfig: () => ({ agentNotifyTool: enabled }),
+    dispatch: (parts) => {
+      const f = { id: `n-${dispatched.length + 1}`, ...parts };
+      dispatched.push(f);
+      return f;
+    },
+    now: () => clock,
+    cooldownMs: 1000,
+  });
+  const ok1 = await tool.execute({ message: 'hi', title: 'T', level: 'warn' }, { agent: { id: 'S1', session: { id: 'S1' } } });
+  assert(ok1.ok === true && ok1.delivered === true && dispatched[0].subtype === 'agent-tool' && dispatched[0].severity === 'warn' && dispatched[0].sessionTitle === 'T',
+    '#67 pharos_notify 正常派发 remote/agent-tool 帧');
+  const rl = await tool.execute({ message: 'spam' }, { agent: { id: 'S1', session: { id: 'S1' } } });
+  assert(rl.ok === true && rl.delivered === false && rl.reason === 'rate-limited', '#67 同会话冷却期内限流');
+  const other = await tool.execute({ message: 'other' }, { agent: { id: 'S2', session: { id: 'S2' } } });
+  assert(other.ok === true && other.delivered === true, '#67 不同会话独立计冷却');
+  clock += 1500;
+  const after = await tool.execute({ message: 'again' }, { agent: { id: 'S1', session: { id: 'S1' } } });
+  assert(after.ok === true && after.delivered === true, '#67 冷却期过后可再次发送');
+  const bad = await tool.execute({ message: '   ' }, { agent: { id: 'S1', session: { id: 'S1' } } });
+  assert(bad.ok === false && bad.delivered === false && bad.reason === 'invalid-message', '#67 空消息返回 invalid-message');
+  enabled = false;
+  const off = await tool.execute({ message: 'off' }, { agent: { id: 'S3', session: { id: 'S3' } } });
+  assert(off.ok === true && off.delivered === false && off.reason === 'disabled', '#67 agentNotifyTool=false 拒绝发送');
+
+  // Host 集成：ctx.inject(['tools']) + disposer 清理
+  const { ctx, disposer } = setup({ dedupeMs: 0, watchdogIntervalMs: 0, digestCheckIntervalMs: 0 });
+  const registered = [];
+  let toolDisposed = 0;
+  const toolsCb = ctx.injects.get('tools');
+  assert(typeof toolsCb === 'function', '#67 host 集成注册了 tools inject 回调');
+  toolsCb({
+    tools: {
+      register: (def) => {
+        registered.push(def);
+        return () => { toolDisposed++; };
+      },
+    },
+  });
+  assert(registered.length === 1 && registered[0].name === 'pharos_notify',
+    '#67 host 集成通过 ctx.inject(["tools"]) 注册 pharos_notify');
+  const sse = callApi(ctx, '/pharos/api/stream', { waitEnd: false });
+  await wait(20);
+  const res = await registered[0].execute({ message: 'from agent', title: 'Agent' }, { agent: { id: 'AG-1', session: { id: 'AG-1' } } });
+  await wait(20);
+  assert(res.delivered === true && sseFrames(sse.res).some((f) => f.subtype === 'agent-tool' && f.note === 'from agent'),
+    '#67 pharos_notify 经 host 广播 SSE');
+
+  // PR#68 review #5: 安静时段被抑制时返回 delivered=false 且不消耗冷却
+  await putConfig(ctx, { quietHours: { enabled: true, start: '00:00', end: '23:59' } });
+  const qRes = await registered[0].execute({ message: 'quiet msg', title: 'Quiet' }, { agent: { id: 'AG-Q', session: { id: 'AG-Q' } } });
+  assert(qRes.ok === true && qRes.delivered === false && qRes.reason === 'quiet-hours',
+    `#67 安静时段 pharos_notify 返回 delivered=false 与 quiet-hours（实得 ${JSON.stringify(qRes)}）`);
+  await putConfig(ctx, { quietHours: { enabled: false, start: '00:00', end: '23:59' } });
+  const qAfter = await registered[0].execute({ message: 'after quiet', title: 'After' }, { agent: { id: 'AG-Q', session: { id: 'AG-Q' } } });
+  assert(qAfter.ok === true && qAfter.delivered === true,
+    '#67 安静时段抑制未消耗 10s 冷却，关闭安静时段后立即可发');
+
+  disposer();
+  assert(toolDisposed === 1, '#67 disposer 卸载 pharos_notify 工具');
+
+  // disposed 守卫：卸载后才触发 tools inject 回调不注册工具
+  const lateHost = setup({ dedupeMs: 0, watchdogIntervalMs: 0, digestCheckIntervalMs: 0 });
+  const lateCb = lateHost.ctx.injects.get('tools');
+  lateHost.disposer();
+  let lateReg = 0;
+  lateCb({ tools: { register: () => { lateReg++; return () => {}; } } });
+  assert(lateReg === 0, '#67 disposer 后触发 tools inject 回调跳过注册');
+
+  // agentNotifyTool=false 跳过注册
+  const disabledHost = setup({ config: { agentNotifyTool: false }, watchdogIntervalMs: 0, digestCheckIntervalMs: 0 });
+  assert(!disabledHost.ctx.injects.has('tools'), '#67 agentNotifyTool=false 时不注册 tools inject');
+  disabledHost.disposer();
 }
 
 console.log(failed === 0
