@@ -2036,6 +2036,7 @@ if (!stats) {
   fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
   await putConfig(ctx, {
     skipSubagents: true,
+    language: 'zh',
     webhooks: [
       { name: 'ny-only', channel: 'generic', url: 'https://x.invalid/ny', secret: '', events: ['needs-you'], enabled: true },
       { name: 'done-only', channel: 'generic', url: 'https://x.invalid/done', secret: '', events: ['done'], enabled: true },
@@ -3429,6 +3430,124 @@ if (!stats) {
   const disabledHost = setup({ config: { agentNotifyTool: false }, watchdogIntervalMs: 0, digestCheckIntervalMs: 0 });
   assert(!disabledHost.ctx.injects.has('tools'), '#67 agentNotifyTool=false 时不注册 tools inject');
   disabledHost.disposer();
+}
+
+// ---- 50. issue #23：frames.js 5 个纯导出直接单测 ----
+{
+  assert(frames.formatDuration(0) === '0s' && frames.formatDuration(59000) === '59s'
+    && frames.formatDuration(65000) === '1m 5s' && frames.formatDuration(3660000) === '1h 1m', '#23 formatDuration 格式化毫秒时长');
+  assert(frames.parseClock('08:30') === 510 && frames.parseClock('23:59') === 1439
+    && frames.parseClock('bad') === null && frames.parseClock('25:00') === null, '#23 parseClock 解析 HH:MM');
+  assert(frames.isLimitFailureCode('RATE_LIMIT') === true
+    && frames.isLimitFailureCode('quota_exceeded') === true
+    && frames.isLimitFailureCode('NETWORK_ERROR') === false, '#23 isLimitFailureCode 判定限额错误码');
+  assert(frames.sessionTitleOf({ events: [{ type: 'session/title', data: { title: 'My Chat' } }] }) === 'My Chat'
+    && frames.sessionTitleOf({ id: 'abc' }, 'fallback') === 'fallback', '#23 sessionTitleOf 提取标题与回退');
+  assert(frames.sessionIdOf({ id: 's-123' }) === 's-123'
+    && frames.sessionIdOf({ header: { id: 'h-456' } }) === 'h-456'
+    && frames.sessionIdOf(null) === '', '#23 sessionIdOf 提取会话 ID');
+}
+
+// ---- 51. issue #23：6 个 /pharos/api/* 路由真实 node:http 集成测试 ----
+{
+  const http = await import('node:http');
+  const hostMod = await import('../lib/host.js');
+  const { createInbox } = await import('../lib/host/inbox.js');
+  const tmpStore = store.createStore({ get: () => ({ name: 'http-test', dir: path.join(DSH_HOME, 'http-test') }) });
+  const bus = hostMod.createFrameBus({ dedupeMs: 0 });
+  const inbox = createInbox();
+  let registeredHandler = null;
+  const server = http.createServer((req, res) => {
+    if (registeredHandler) registeredHandler(req, res);
+    else { res.writeHead(500); res.end(); }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const httpReq = (url, { method = 'GET', headers = {}, body } = {}) => new Promise((resolve, reject) => {
+    const req = http.request(url, { method, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+  const disposeRoutes = routes.registerRoutes({
+    webServer: {
+      register: ({ handler }) => { registeredHandler = handler; return () => { registeredHandler = null; }; },
+    },
+    store: tmpStore,
+    bus,
+    dispatch: (parts) => {
+      const f = frames.makeFrame({ source: 'host', ...parts });
+      bus.emit(f);
+      inbox.record(f);
+      return f;
+    },
+    origin: `127.0.0.1:${port}`,
+    inbox,
+    listWebhookFailures: () => [{ channel: 'slack', error: 'HTTP 500' }],
+  });
+  try {
+    const cfgRes = await httpReq(`${base}/pharos/api/config`);
+    assert(cfgRes.status === 200 && JSON.parse(cfgRes.body).enabled === true, '#23 HTTP GET /config 返回 200');
+    const putRes = await httpReq(`${base}/pharos/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ minTurnDurationMs: 1234 }),
+    });
+    assert(putRes.status === 200 && JSON.parse(putRes.body).minTurnDurationMs === 1234, '#23 HTTP PUT /config 更新配置');
+    const whRes = await httpReq(`${base}/pharos/api/webhooks`);
+    assert(whRes.status === 200 && Array.isArray(JSON.parse(whRes.body)), '#23 HTTP GET /webhooks 返回数组');
+    const failRes = await httpReq(`${base}/pharos/api/webhooks/failures`);
+    assert(failRes.status === 200 && JSON.parse(failRes.body).failures.length === 1, '#23 HTTP GET /webhooks/failures 返回失败列表');
+    const trigRes = await httpReq(`${base}/pharos/api/trigger`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'HTTP', body: 'ping' }),
+    });
+    assert(trigRes.status === 200 && JSON.parse(trigRes.body).ok === true, '#23 HTTP POST /trigger 返回 ok:true');
+    const inboxRes = await httpReq(`${base}/pharos/api/inbox`);
+    assert(inboxRes.status === 200 && JSON.parse(inboxRes.body).unreadCount >= 1, '#23 HTTP GET /inbox 包含触发记录');
+    const streamOk = await new Promise((resolve, reject) => {
+      const req = http.get(`${base}/pharos/api/stream`, (res) => {
+        const ok = res.statusCode === 200 && String(res.headers['content-type'] || '').includes('text/event-stream');
+        res.destroy();
+        resolve(ok);
+      });
+      req.on('error', reject);
+    });
+    assert(streamOk, '#23 HTTP GET /stream 返回 text/event-stream');
+
+    // Error paths (PR #69 review P2-5)
+    const r404 = await httpReq(`${base}/pharos/api/does-not-exist`);
+    assert(r404.status === 404, `#23 HTTP 未知路由返回 404（实得 ${r404.status}）`);
+    const r405 = await httpReq(`${base}/pharos/api/config`, { method: 'DELETE' });
+    assert(r405.status === 405, `#23 HTTP DELETE /config 返回 405（实得 ${r405.status}）`);
+    const r400 = await httpReq(`${base}/pharos/api/trigger`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'bad' });
+    assert(r400.status === 400, `#23 HTTP POST /trigger 非 JSON 返回 400（实得 ${r400.status}）`);
+    const r403 = await httpReq(`${base}/pharos/api/inbox`, { method: 'DELETE', headers: { origin: 'https://evil.example' } });
+    assert(r403.status === 403, `#23 HTTP DELETE /inbox 跨源 Origin 返回 403（实得 ${r403.status}）`);
+
+    // English {kindLabel} & language: 'auto' (PR #69 review P1-1 / re-review #3)
+    assert(webhook.renderTemplate('{kindLabel}', { kind: 'done' }, { language: 'en' }) === 'Done'
+      && webhook.renderTemplate('{kindLabel}', { kind: 'error' }, { language: 'en' }) === 'Error'
+      && webhook.renderTemplate('{kindLabel}', { kind: 'done' }) === '完成',
+    '#30 webhook renderTemplate 支持英文 {kindLabel} 并默认中文');
+    assert(webhook.resolveWebhookLanguage('auto', { LANG: 'en_US.UTF-8' }) === 'en'
+      && webhook.resolveWebhookLanguage('auto', { LANG: 'ja_JP.UTF-8' }) === 'en'
+      && webhook.resolveWebhookLanguage('auto', { LANG: 'zh_CN.UTF-8' }) === 'zh'
+      && webhook.renderTemplate('{kindLabel}', { kind: 'done' }, { language: 'auto', env: { LANG: 'en_US.UTF-8' } }) === 'Done'
+      && webhook.renderTemplate('{kindLabel}', { kind: 'done' }, { language: 'auto', env: { LANG: 'zh_CN.UTF-8' } }) === '完成',
+    '#30 resolveWebhookLanguage 正确解析 auto 与系统 locale');
+  } finally {
+    disposeRoutes();
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+    tmpStore.dispose();
+  }
 }
 
 console.log(failed === 0

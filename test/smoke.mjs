@@ -3266,6 +3266,171 @@ if (!m1Ready) {
       m1a(viewSrc.includes('allowPrivateWebhookUrls'), '#66 settings-view.js 包含 allowPrivateWebhookUrls 开关');
       m1a(viewSrc.includes('agentNotifyTool'), '#67 settings-view.js 包含 agentNotifyTool 开关');
     }
+
+    // Batch 2 (#23/#30/#31): settings-view pure functions, i18n key parity, ARIA & reduced-motion
+    {
+      const viewSrc = fs.readFileSync(new URL('../lib/settings-view.js', import.meta.url), 'utf8');
+      const viewSandbox = {
+        module: { exports: {} },
+        exports: {},
+        console,
+        setTimeout,
+        clearTimeout,
+        navigator: { language: 'zh-CN' },
+        document: { documentElement: { lang: 'zh-CN' } },
+      };
+      viewSandbox.exports = viewSandbox.module.exports;
+      viewSandbox.window = viewSandbox;
+      viewSandbox.globalThis = viewSandbox;
+      const reactMock = {
+        createElement: (type, props, ...children) => ({
+          type,
+          props: props || {},
+          children: children.length === 1 && Array.isArray(children[0]) ? children[0] : children,
+        }),
+        useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+        useEffect: () => {},
+        useRef: (init) => ({ current: init }),
+      };
+      viewSandbox.require = (name) => (name === 'react' ? reactMock : null);
+      viewSandbox.React = reactMock;
+      vm.runInNewContext(viewSrc, viewSandbox, { filename: 'settings-view.js' });
+      const internals = viewSandbox.module.exports._internals;
+      m1a(!!internals, '#23 settings-view.js 暴露 _internals 纯函数接口');
+      if (internals) {
+        const dc = internals.defaultConfig();
+        m1a(dc && dc.enabled === true && dc.language === 'auto' && Array.isArray(dc.webhooks),
+          '#23 defaultConfig 返回完整默认配置');
+        const merged = internals.mergeConfig(dc, { volume: 0.25, language: 'en' });
+        m1a(merged.volume === 0.25 && merged.language === 'en' && merged.enabled === true,
+          '#23 mergeConfig 合并补丁并保留默认项');
+        m1a(internals.templatePresetOf('') === 'concise', '#23 templatePresetOf 空模板默认 concise');
+        m1a(internals.templatePresetOf('custom {title}') === 'custom', '#23 templatePresetOf 识别自定义模板');
+        m1a(internals.migrateTemplate('custom {title}') === 'custom {title}', '#23 migrateTemplate 保留用户自定义模板');
+
+        const zhKeys = Object.keys(internals.STR.zh).sort();
+        const enKeys = Object.keys(internals.STR.en).sort();
+        m1a(zhKeys.join(',') === enKeys.join(','),
+          `#30 STR.zh 与 STR.en key 集合完全一致（zh=${zhKeys.length}, en=${enKeys.length}）`);
+        m1a(enKeys.every((k) => typeof internals.STR.en[k] === 'string' && (k === 'whFailCountSuffix' || internals.STR.en[k].length > 0)),
+          '#30 STR.en 所有文案非空');
+        m1a(internals.resolveLang({ language: 'en' }) === 'en'
+          && internals.resolveLang({ language: 'zh' }) === 'zh'
+          && internals.resolveLang({ language: 'auto' }) === 'zh',
+          '#30 resolveLang 按 language / document.lang 判定');
+        viewSandbox.document.documentElement.lang = 'ja-JP';
+        m1a(internals.resolveLang({ language: 'auto' }) === 'en',
+          '#30 resolveLang 在非 zh* locale (ja-JP) 下与 client.js 一致返回 en');
+        viewSandbox.document.documentElement.lang = 'zh-CN';
+        m1a(internals.t('en', 'sectionBasic') === 'General' && internals.slotLabelOf('en') === 'Notifications',
+          '#30 t()/slotLabelOf() 英文模式返回英文文案');
+
+        // 真实渲染树断言：English 模式下零中文残留、全部表单控件有 label、单一 live region
+        viewSandbox.localStorage = {
+          getItem: (k) => (k === 'dshPharos.config' ? JSON.stringify({
+            ...dc,
+            language: 'en',
+            routingRules: [{ id: 'r1', name: 'Rule1', enabled: true, cwdPattern: '/work', keyword: 'err', events: ['done'], action: 'webhooks-only', webhookIds: ['wh1'] }],
+            watchdog: { ...dc.watchdog, enabled: true },
+          }) : null),
+          setItem: () => {},
+        };
+        const enTree = internals.PharosSettingsView();
+        // 重新渲染带 hostState='ok' + webhook 行（含 custom 模板 textarea）以覆盖全部区块
+        // 严格对齐 PharosSettingsView 的 useState 调用顺序：
+        // 0: cfg, 1: webhooks, 2: hostState, 3: notice, 4: saving, 5: debugLines, 6: tokenMode, 7: tokenDraft, 8: webhookFailures
+        const useStateOverrides = [
+          { ...dc, language: 'en', routingRules: [{ id: 'r1', name: 'Rule1', enabled: true, cwdPattern: '/work', keyword: 'err', events: ['done'], action: 'webhooks-only', webhookIds: ['wh1'] }], watchdog: { ...dc.watchdog, enabled: true } },
+          [{ _key: 'k1', id: 'wh1', name: 'Team', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '', events: [], enabled: true, template: 'custom {title}', _secretDirty: false }],
+          'ok', // hostState
+          { key: 'noticeDigestSuppressed', vars: { reason: 'quiet-hours' }, kind: 'err' }, // notice
+          false, // saving
+          [], // debugLines
+          'keep', // tokenMode
+          '', // tokenDraft
+          [], // webhookFailures
+        ];
+        let hookIdx = 0;
+        reactMock.useState = (init) => {
+          const i = hookIdx++;
+          const val = i < useStateOverrides.length ? useStateOverrides[i] : (typeof init === 'function' ? init() : init);
+          return [val, () => {}];
+        };
+        const fullTree = internals.PharosSettingsView();
+        const cjkHits = [];
+        const rawKeyHits = [];
+        const labelForSet = new Set();
+        const controls = [];
+        let liveRegions = 0;
+        const textChunks = [];
+        const walk = (node) => {
+          if (node === null || node === undefined || typeof node === 'boolean') return;
+          if (typeof node === 'string' || typeof node === 'number') {
+            const s = String(node);
+            textChunks.push(s);
+            if (/[\u4e00-\u9fff]/.test(s) && s !== '中文') cjkHits.push(s);
+            if (/^(test|ev|ch|act)_[a-z_]+$/.test(s)) rawKeyHits.push(s);
+            return;
+          }
+          if (Array.isArray(node)) { node.forEach(walk); return; }
+          if (typeof node === 'object' && node.props) {
+            if (node.type === 'label' && typeof node.props.htmlFor === 'string') {
+              labelForSet.add(node.props.htmlFor);
+            }
+            if (node.props['aria-live']) liveRegions++;
+            for (const attr of ['placeholder', 'aria-label', 'title']) {
+              const v = node.props[attr];
+              if (typeof v === 'string' && /[\u4e00-\u9fff]/.test(v)) cjkHits.push(`${attr}=${v}`);
+            }
+            if (node.type === 'select' || node.type === 'textarea' || (node.type === 'input' && node.props.type !== 'checkbox' && node.props.type !== 'radio')) {
+              controls.push({ type: node.type, id: node.props.id, ariaLabel: node.props['aria-label'] });
+            }
+            walk(node.children);
+          }
+        };
+        walk(fullTree);
+        const allText = textChunks.join(' ');
+        m1a(enTree !== null && cjkHits.length === 0,
+          `#30 English 模式完整渲染树零中文残留（hits=${JSON.stringify(cjkHits.slice(0, 5))}）`);
+        m1a(rawKeyHits.length === 0,
+          `#30 渲染树无原始 i18n key 泄漏（rawKeys=${JSON.stringify(rawKeyHits)}）`);
+        m1a(allText.includes('Host online'), '#30 渲染树真实处于 hostState=ok（包含 "Host online"）');
+        m1a(allText.includes('Digest suppressed; unread kept (reason: quiet-hours).'),
+          '#30 结构化 notice 在英文模式下输出完整真实译文（而非通用 Save failed）');
+        m1a(allText.includes('Test: Needs you') && allText.includes('Test: Workflow'),
+          '#30 TEST_KINDS 含 Test: Needs you 与 Test: Workflow 译文');
+        for (const h of ['General', 'Timing', 'Quiet hours', 'Filters', 'Webhooks', 'Inbox', 'Advanced', 'Test']) {
+          m1a(allText.includes(h), `#30 English 模式包含标题 "${h}"`);
+        }
+        const unlabeled = controls.filter((c) => !((c.id && labelForSet.has(c.id)) || (typeof c.ariaLabel === 'string' && c.ariaLabel.length > 0)));
+        m1a(controls.length >= 15 && unlabeled.length === 0,
+          `#31 渲染树全部 ${controls.length} 个表单控件均有 label htmlFor 或 aria-label（unlabeled=${JSON.stringify(unlabeled)}）`);
+        m1a(liveRegions === 1, `#31 正常在线态仅保留 1 个 aria-live 区域避免重复播报（实得 ${liveRegions}）`);
+      }
+
+      // #31 prefers-reduced-motion: 静态前缀 + 无定时闪烁 + marker 还原
+      const r31 = m1Reload({ bag: { pageFocus: false } });
+      r31.context.Notification = undefined;
+      r31.context.window.matchMedia = () => ({ matches: true });
+      r31.context.document.title = 'DSH Base';
+      const ui31 = m1Apply(r31, { extraRows: { RM1: { id: 'RM1', displayTitle: 'RM Session' } } });
+      const es31 = r31.ES.instances.at(-1);
+      es31.dispatch(m1Frame('error', 'RM1', 'boom'), 'pharos');
+      const titleAfter = r31.context.document.title;
+      await m1Wait(600);
+      const titleLater = r31.context.document.title;
+      m1a(titleAfter === titleLater && titleAfter.startsWith('⏳ '),
+        `#31 prefers-reduced-motion 开启时显示静态 ⏳ 前缀且不定时闪烁（title=${JSON.stringify(titleAfter)}）`);
+      ui31.status.set('RM1', { running: true, pendingInteraction: { id: 'p-rm' }, completionUnread: false });
+      ui31.tick();
+      m1a(r31.context.document.title.includes('🔔 需要你 · '),
+        `#31 prefers-reduced-motion 下 needs-you 保留静态 🔔 标记（title=${JSON.stringify(r31.context.document.title)}）`);
+      ui31.status.set('RM1', { running: false, pendingInteraction: null, completionUnread: false });
+      ui31.tick();
+      m1a(!r31.context.document.title.includes('🔔 需要你 · '),
+        `#31 prefers-reduced-motion 下清除 pending 后移除 🔔 标记（title=${JSON.stringify(r31.context.document.title)}）`);
+      ui31.teardown();
+    }
   }
 }
 
