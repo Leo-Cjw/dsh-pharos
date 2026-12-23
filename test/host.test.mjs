@@ -3519,6 +3519,22 @@ if (!stats) {
       req.on('error', reject);
     });
     assert(streamOk, '#23 HTTP GET /stream 返回 text/event-stream');
+
+    // Error paths (PR #69 review P2-5)
+    const r404 = await httpReq(`${base}/pharos/api/does-not-exist`);
+    assert(r404.status === 404, `#23 HTTP 未知路由返回 404（实得 ${r404.status}）`);
+    const r405 = await httpReq(`${base}/pharos/api/config`, { method: 'DELETE' });
+    assert(r405.status === 405, `#23 HTTP DELETE /config 返回 405（实得 ${r405.status}）`);
+    const r400 = await httpReq(`${base}/pharos/api/trigger`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'bad' });
+    assert(r400.status === 400, `#23 HTTP POST /trigger 非 JSON 返回 400（实得 ${r400.status}）`);
+    const r403 = await httpReq(`${base}/pharos/api/inbox`, { method: 'DELETE', headers: { origin: 'https://evil.example' } });
+    assert(r403.status === 403, `#23 HTTP DELETE /inbox 跨源 Origin 返回 403（实得 ${r403.status}）`);
+
+    // English {kindLabel} (PR #69 review P1-1)
+    assert(webhook.renderTemplate('{kindLabel}', { kind: 'done' }, { language: 'en' }) === 'Done'
+      && webhook.renderTemplate('{kindLabel}', { kind: 'error' }, { language: 'en' }) === 'Error'
+      && webhook.renderTemplate('{kindLabel}', { kind: 'done' }) === '完成',
+    '#30 webhook renderTemplate 支持英文 {kindLabel} 并默认中文');
   } finally {
     disposeRoutes();
     server.closeAllConnections?.();

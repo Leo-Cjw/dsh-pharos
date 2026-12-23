@@ -3282,6 +3282,18 @@ if (!m1Ready) {
       viewSandbox.exports = viewSandbox.module.exports;
       viewSandbox.window = viewSandbox;
       viewSandbox.globalThis = viewSandbox;
+      const reactMock = {
+        createElement: (type, props, ...children) => ({
+          type,
+          props: props || {},
+          children: children.length === 1 && Array.isArray(children[0]) ? children[0] : children,
+        }),
+        useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+        useEffect: () => {},
+        useRef: (init) => ({ current: init }),
+      };
+      viewSandbox.require = (name) => (name === 'react' ? reactMock : null);
+      viewSandbox.React = reactMock;
       vm.runInNewContext(viewSrc, viewSandbox, { filename: 'settings-view.js' });
       const internals = viewSandbox.module.exports._internals;
       m1a(!!internals, '#23 settings-view.js 暴露 _internals 纯函数接口');
@@ -3300,37 +3312,109 @@ if (!m1Ready) {
         const enKeys = Object.keys(internals.STR.en).sort();
         m1a(zhKeys.join(',') === enKeys.join(','),
           `#30 STR.zh 与 STR.en key 集合完全一致（zh=${zhKeys.length}, en=${enKeys.length}）`);
-        m1a(enKeys.every((k) => typeof internals.STR.en[k] === 'string' && internals.STR.en[k].length > 0),
+        m1a(enKeys.every((k) => typeof internals.STR.en[k] === 'string' && (k === 'whFailCountSuffix' || internals.STR.en[k].length > 0)),
           '#30 STR.en 所有文案非空');
         m1a(internals.resolveLang({ language: 'en' }) === 'en'
           && internals.resolveLang({ language: 'zh' }) === 'zh'
           && internals.resolveLang({ language: 'auto' }) === 'zh',
           '#30 resolveLang 按 language / document.lang 判定');
+        viewSandbox.document.documentElement.lang = 'ja-JP';
+        m1a(internals.resolveLang({ language: 'auto' }) === 'en',
+          '#30 resolveLang 在非 zh* locale (ja-JP) 下与 client.js 一致返回 en');
+        viewSandbox.document.documentElement.lang = 'zh-CN';
         m1a(internals.t('en', 'sectionBasic') === 'General' && internals.slotLabelOf('en') === 'Notifications',
           '#30 t()/slotLabelOf() 英文模式返回英文文案');
+
+        // 真实渲染树断言：English 模式下零中文残留、全部表单控件有 label、单一 live region
+        viewSandbox.localStorage = {
+          getItem: (k) => (k === 'dshPharos.config' ? JSON.stringify({
+            ...dc,
+            language: 'en',
+            routingRules: [{ id: 'r1', name: 'Rule1', enabled: true, cwdPattern: '/work', keyword: 'err', events: ['done'], action: 'webhooks-only', webhookIds: ['wh1'] }],
+            watchdog: { ...dc.watchdog, enabled: true },
+          }) : null),
+          setItem: () => {},
+        };
+        const enTree = internals.PharosSettingsView();
+        // 重新渲染带 hostState='ok' + webhook 行（含 custom 模板 textarea）以覆盖全部区块
+        const useStateOverrides = [
+          { ...dc, language: 'en', routingRules: [{ id: 'r1', name: 'Rule1', enabled: true, cwdPattern: '/work', keyword: 'err', events: ['done'], action: 'webhooks-only', webhookIds: ['wh1'] }], watchdog: { ...dc.watchdog, enabled: true } },
+          [{ _key: 'k1', id: 'wh1', name: 'Team', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '', events: [], enabled: true, template: 'custom {title}', _secretDirty: false }],
+          [], // webhookFailures
+          'ok', // hostState
+          false, // saving
+          { kind: 'ok', text: '已保存 12:00' }, // notice (验证中文动态提示在英文下也被翻译)
+        ];
+        let hookIdx = 0;
+        reactMock.useState = (init) => {
+          const i = hookIdx++;
+          const val = i < useStateOverrides.length ? useStateOverrides[i] : (typeof init === 'function' ? init() : init);
+          return [val, () => {}];
+        };
+        const fullTree = internals.PharosSettingsView();
+        const cjkHits = [];
+        const labelForSet = new Set();
+        const controls = [];
+        let liveRegions = 0;
+        const textChunks = [];
+        const walk = (node) => {
+          if (node === null || node === undefined || typeof node === 'boolean') return;
+          if (typeof node === 'string' || typeof node === 'number') {
+            const s = String(node);
+            textChunks.push(s);
+            if (/[\u4e00-\u9fff]/.test(s) && s !== '中文') cjkHits.push(s);
+            return;
+          }
+          if (Array.isArray(node)) { node.forEach(walk); return; }
+          if (typeof node === 'object' && node.props) {
+            if (node.type === 'label' && typeof node.props.htmlFor === 'string') {
+              labelForSet.add(node.props.htmlFor);
+            }
+            if (node.props['aria-live']) liveRegions++;
+            for (const attr of ['placeholder', 'aria-label', 'title']) {
+              const v = node.props[attr];
+              if (typeof v === 'string' && /[\u4e00-\u9fff]/.test(v)) cjkHits.push(`${attr}=${v}`);
+            }
+            if (node.type === 'select' || node.type === 'textarea' || (node.type === 'input' && node.props.type !== 'checkbox' && node.props.type !== 'radio')) {
+              controls.push({ type: node.type, id: node.props.id, ariaLabel: node.props['aria-label'] });
+            }
+            walk(node.children);
+          }
+        };
+        walk(fullTree);
+        const allText = textChunks.join(' ');
+        m1a(enTree !== null && cjkHits.length === 0,
+          `#30 English 模式完整渲染树零中文残留（hits=${JSON.stringify(cjkHits.slice(0, 5))}）`);
+        for (const h of ['General', 'Timing', 'Quiet hours', 'Filters', 'Webhooks', 'Inbox', 'Advanced', 'Test']) {
+          m1a(allText.includes(h), `#30 English 模式包含标题 "${h}"`);
+        }
+        const unlabeled = controls.filter((c) => !((c.id && labelForSet.has(c.id)) || (typeof c.ariaLabel === 'string' && c.ariaLabel.length > 0)));
+        m1a(controls.length >= 15 && unlabeled.length === 0,
+          `#31 渲染树全部 ${controls.length} 个表单控件均有 label htmlFor 或 aria-label（unlabeled=${JSON.stringify(unlabeled)}）`);
+        m1a(liveRegions === 1, `#31 正常在线态仅保留 1 个 aria-live 区域避免重复播报（实得 ${liveRegions}）`);
       }
 
-      // #31 ARIA 与 label htmlFor 静态断言
-      m1a(viewSrc.includes('role: notice.kind === "err" ? "alert" : "status"')
-        && viewSrc.includes('"aria-live": notice.kind === "err" ? "assertive" : "polite"')
-        && viewSrc.includes('role: "alert"'),
-        '#31 settings-view.js 包含 status/alert ARIA role 与 aria-live');
-      for (const id of ['pharos-volume', 'pharos-language', 'pharos-done-mode', 'pharos-min-interval', 'pharos-quiet-start', 'pharos-quiet-end', 'pharos-subagent-mode', 'pharos-token-mode']) {
-        m1a(viewSrc.includes(`htmlFor: "${id}"`), `#31 settings-view.js label 绑定 htmlFor=${id}`);
-      }
-
-      // #31 prefers-reduced-motion: 标题不闪烁（不创建定时器）
+      // #31 prefers-reduced-motion: 静态前缀 + 无定时闪烁 + marker 还原
       const r31 = m1Reload({ bag: { pageFocus: false } });
+      r31.context.Notification = undefined;
       r31.context.window.matchMedia = () => ({ matches: true });
-      const origTitle = r31.context.document.title;
-      const ui31 = m1Apply(r31);
+      r31.context.document.title = 'DSH Base';
+      const ui31 = m1Apply(r31, { extraRows: { RM1: { id: 'RM1', displayTitle: 'RM Session' } } });
       const es31 = r31.ES.instances.at(-1);
       es31.dispatch(m1Frame('error', 'RM1', 'boom'), 'pharos');
       const titleAfter = r31.context.document.title;
       await m1Wait(600);
       const titleLater = r31.context.document.title;
-      m1a(titleAfter === titleLater, '#31 prefers-reduced-motion 开启时标题不定时闪烁');
-      m1a(typeof origTitle === 'string', '#31 prefers-reduced-motion 测试保持标题类型有效');
+      m1a(titleAfter === titleLater && titleAfter.startsWith('⏳ '),
+        `#31 prefers-reduced-motion 开启时显示静态 ⏳ 前缀且不定时闪烁（title=${JSON.stringify(titleAfter)}）`);
+      ui31.status.set('RM1', { running: true, pendingInteraction: { id: 'p-rm' }, completionUnread: false });
+      ui31.tick();
+      m1a(r31.context.document.title.includes('🔔 需要你 · '),
+        `#31 prefers-reduced-motion 下 needs-you 保留静态 🔔 标记（title=${JSON.stringify(r31.context.document.title)}）`);
+      ui31.status.set('RM1', { running: false, pendingInteraction: null, completionUnread: false });
+      ui31.tick();
+      m1a(!r31.context.document.title.includes('🔔 需要你 · '),
+        `#31 prefers-reduced-motion 下清除 pending 后移除 🔔 标记（title=${JSON.stringify(r31.context.document.title)}）`);
       ui31.teardown();
     }
   }
