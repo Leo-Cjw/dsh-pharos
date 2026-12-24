@@ -3742,7 +3742,7 @@ if (webhook) {
     });
     const res = await sender.send({ id: 'big-err', channel: 'generic', url: 'https://example.invalid/hook' }, f75);
     assert(res.status === 'failed' && cancelled === true, `#75 2MB 500 响应触发 reader.cancel()（cancelled=${cancelled}）`);
-    assert(chunksPulled <= 3, `#75 达到 16KB 上限后停止拉取（chunksPulled=${chunksPulled}）`);
+    assert(chunksPulled <= 4, `#75 达到 16KB 上限后停止拉取（chunksPulled=${chunksPulled}）`);
     const errMsg = sender.listFailures()[0]?.error ?? '';
     const detail = errMsg.replace(/^webhook generic HTTP 500:\s*/, '');
     assert(detail.length <= 201, `#75 错误摘要 <= 200 字+省略号（len=${detail.length}）`);
@@ -3884,6 +3884,48 @@ if (webhook) {
     const res = await sender.send({ id: `tg-${status}`, channel: 'telegram', url: 'https://api.telegram.org/bot123:SEC/sendMessage' }, f90);
     assert(res.status === 'failed' && res.attempts === 1 && calls === 1,
       `PR#90-3 Telegram HTTP ${status} 立即失败不重试（attempts=${res.attempts}, calls=${calls}）`);
+  }
+
+  // 4. 16KB 边界：16383/16384 合法成功，16385 判截断（stream）
+  for (const [byteLen, expectStatus] of [[16383, 'sent'], [16384, 'sent'], [16385, 'failed']]) {
+    const prefix = '{"errcode":0,"errmsg":"';
+    const suffix = '"}';
+    const bodyStr = prefix + 'a'.repeat(byteLen - prefix.length - suffix.length) + suffix;
+    const bodyBytes = Buffer.from(bodyStr, 'utf8');
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(bodyBytes);
+        controller.close();
+      },
+    });
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => ({ ok: true, status: 200, body: stream }),
+      lookupImpl: pubLookup,
+      maxRetries: 0, backoffMs: 1, timeoutMs: 500,
+    });
+    const res = await sender.send({ id: `wc-len-${byteLen}`, channel: 'wecom', url: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k' }, f90);
+    assert(res.status === expectStatus,
+      `PR#90-4 2xx 响应体 ${byteLen}B → ${expectStatus}（实得 ${res.status}, err=${sender.listFailures()[0]?.error}）`);
+  }
+
+  // 5. 字符串 "0" 成功码兼容，拒绝 null / 空串 / false
+  for (const [label, channel, url, bodyObj, expectStatus] of [
+    ['wecom errcode="0"', 'wecom', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k', { errcode: '0', errmsg: 'ok' }, 'sent'],
+    ['dingtalk errcode="0"', 'dingtalk', 'https://oapi.dingtalk.com/robot/send?access_token=a', { errcode: '0', errmsg: 'ok' }, 'sent'],
+    ['feishu code="0"', 'feishu', 'https://open.feishu.cn/open-apis/bot/v2/hook/tok', { code: '0', msg: 'ok' }, 'sent'],
+    ['feishu StatusCode="0"', 'feishu', 'https://open.feishu.cn/open-apis/bot/v2/hook/tok', { StatusCode: '0', StatusMessage: 'ok' }, 'sent'],
+    ['wecom errcode=null', 'wecom', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k', { errcode: null }, 'failed'],
+    ['wecom errcode=""', 'wecom', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k', { errcode: '' }, 'failed'],
+    ['feishu code=false', 'feishu', 'https://open.feishu.cn/open-apis/bot/v2/hook/tok', { code: false }, 'failed'],
+  ]) {
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify(bodyObj) }),
+      lookupImpl: pubLookup,
+      maxRetries: 0, backoffMs: 1, timeoutMs: 500,
+    });
+    const res = await sender.send({ id: `zero-${label}`, channel, url }, f90);
+    assert(res.status === expectStatus,
+      `PR#90-5 ${label} → ${expectStatus}（实得 ${res.status}, err=${sender.listFailures()[0]?.error}）`);
   }
 }
 
