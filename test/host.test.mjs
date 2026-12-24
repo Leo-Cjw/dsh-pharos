@@ -3806,6 +3806,85 @@ if (webhook) {
       && !serialized.includes('SECRET_TOPIC'),
     '#76 失败缓冲不泄漏飞书 token / Bark key / ntfy topic',
   );
+  // PR #90 review #4: 非法 URL 解析失败不泄漏原始路径
+  assert(
+    webhook.sanitizeWebhookUrl('open.feishu.cn/open-apis/bot/v2/hook/SUPERSECRET', 'feishu') === 'invalid-url',
+    '#76 sanitizeWebhookUrl 对无法解析的 URL 返回 invalid-url',
+  );
+  await sender76.send({ id: 'fs-bad', channel: 'feishu', url: 'open.feishu.cn/open-apis/bot/v2/hook/SUPERSECRET' }, f76);
+  const badUrlFailure = sender76.listFailures().at(-1);
+  assert(
+    badUrlFailure?.url === 'invalid-url' && !JSON.stringify(badUrlFailure).includes('SUPERSECRET'),
+    '#76 非法 URL 失败记录不泄漏飞书 token',
+  );
+}
+
+// ---- PR #90 复审回归：2xx 读取失败 / 截断 / 非 JSON / 缺业务码 / Telegram 4xx ----
+if (webhook) {
+  const f90 = { id: 'f90', kind: 'done', sessionId: 'S90', sessionTitle: 'Rev', note: 'rev', ts: 1700000000000 };
+  const pubLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+  // 1. 2xx 响应体读取中途报错 → failed（不误报 sent）
+  {
+    const errStream = new ReadableStream({
+      pull(controller) { controller.error(new Error('stream aborted')); },
+    });
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => ({ ok: true, status: 200, body: errStream }),
+      lookupImpl: pubLookup,
+      maxRetries: 1, backoffMs: 1, timeoutMs: 500,
+    });
+    const res = await sender.send({ id: 'wc-read-err', channel: 'wecom', url: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k' }, f90);
+    assert(res.status === 'failed' && res.attempts === 2 && sender.listFailures()[0]?.error.includes('response read failed'),
+      `PR#90-1 2xx 读取错误按失败重试而非 sent（status=${res.status}, attempts=${res.attempts}, err=${sender.listFailures()[0]?.error}）`);
+  }
+
+  // 2. 超过 16KB 被截断的 2xx 业务错误体 → failed（不误报 sent）
+  {
+    const payload = JSON.stringify({ errcode: 93000, errmsg: 'x'.repeat(17000) });
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => ({ ok: true, status: 200, text: async () => payload }),
+      lookupImpl: pubLookup,
+      maxRetries: 0, backoffMs: 1, timeoutMs: 500,
+    });
+    const res = await sender.send({ id: 'wc-trunc', channel: 'wecom', url: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k' }, f90);
+    assert(res.status === 'failed' && sender.listFailures()[0]?.error.includes('truncated'),
+      `PR#90-2 截断的 2xx 错误体判失败（status=${res.status}, err=${sender.listFailures()[0]?.error}）`);
+  }
+
+  // 2b. 200 HTML / 空响应 / 缺业务码字段 → failed
+  for (const [label, channel, url, bodyText, codeHint] of [
+    ['HTML 页面', 'wecom', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k', '<html>login</html>', 'invalid-json'],
+    ['空响应', 'feishu', 'https://open.feishu.cn/open-apis/bot/v2/hook/tok', '', 'empty-response'],
+    ['缺 errcode', 'dingtalk', 'https://oapi.dingtalk.com/robot/send?access_token=a', '{}', 'missing-errcode'],
+    ['缺 code', 'feishu', 'https://open.feishu.cn/open-apis/bot/v2/hook/tok', '{"foo":"bar"}', 'missing-code'],
+    ['缺 ok', 'telegram', 'https://api.telegram.org/bot123:SEC/sendMessage', '{"result":{}}', 'missing-ok'],
+  ]) {
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => ({ ok: true, status: 200, text: async () => bodyText }),
+      lookupImpl: pubLookup,
+      maxRetries: 0, backoffMs: 1, timeoutMs: 500,
+    });
+    const res = await sender.send({ id: `rev-${label}`, channel, url }, f90);
+    assert(res.status === 'failed' && sender.listFailures()[0]?.error.includes(codeHint),
+      `PR#90-2 ${label} 判失败且含 ${codeHint}（status=${res.status}, err=${sender.listFailures()[0]?.error}）`);
+  }
+
+  // 3. Telegram 非 2xx 永久错误（400/401/403/404）立即失败不重试
+  for (const status of [400, 401, 403, 404]) {
+    let calls = 0;
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => {
+        calls++;
+        return { ok: false, status, text: async () => JSON.stringify({ ok: false, error_code: status, description: 'permanent' }) };
+      },
+      lookupImpl: pubLookup,
+      maxRetries: 3, backoffMs: 1, timeoutMs: 500,
+    });
+    const res = await sender.send({ id: `tg-${status}`, channel: 'telegram', url: 'https://api.telegram.org/bot123:SEC/sendMessage' }, f90);
+    assert(res.status === 'failed' && res.attempts === 1 && calls === 1,
+      `PR#90-3 Telegram HTTP ${status} 立即失败不重试（attempts=${res.attempts}, calls=${calls}）`);
+  }
 }
 
 console.log(failed === 0
