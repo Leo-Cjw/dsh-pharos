@@ -25,7 +25,7 @@ DSH 桌面端守望提醒插件：**「需要你操作」+「回复完成」+「
 想跑长任务时全程盯着提醒就选第三档。
 
 - **事件来源两条链路（v0.4 双半）**：浏览器半 `uiSession.sessionStatus`（需要你 / 回复完成，沿用 v0.3 语义）＋ host 半 **SSE**（`/pharos/api/stream`，`event: pharos` 命名帧：done / error / interrupted / limit / needs-you / watchdog / job / remote / **workflow**，内置 25s 心跳维持长连）——SSE 帧同时是 webhook 出站推送的事件源。
-- **输出渠道**：系统通知 + 分音型提示音 + 标题标记/`⏳` 闪烁兜底（通知不可用时，6s）＋ **macOS / Linux 主机原生通知**（`hostNotify`，v0.7.0）＋ **Webhook 出站推送**（可选：企微/飞书/钉钉加签 + Bark / ntfy / Telegram Bot + 通用透传；5s 超时、指数退避重试、失败环形缓冲 50 条；受 quiet hours / events / 子代理分级过滤 / 路由规则约束）。
+- **输出渠道**：系统通知 + 分音型提示音 + 标题标记/`⏳` 闪烁兜底（通知不可用时，6s）＋ **macOS / Linux 主机原生通知**（`hostNotify`，v0.7.0）＋ **内存收件箱与离开摘要**（`awayDigest`，v0.8.0）＋ **Webhook 出站推送**（可选：企微/飞书/钉钉加签 + Slack / Discord / Bark / ntfy / Telegram Bot + 通用透传；默认拦截私有/回环地址与重定向，5s 超时、指数退避重试、失败环形缓冲 50 条与 URL 脱敏；受 quiet hours / events / 子代理分级过滤 / 路由规则约束）。
 - 点通知：窗口回前台，并**跳转到对应会话**（v0.6.3 起走宿主的 `uiWorkspace.openSession`，真正切换主视图；不再是修复前那种「只拉窗口不换页」的 best-effort）。
 - 去重：SSE 帧级 2s 窗口 + Web Locks / `localStorage` 跨标签去重（v0.7.0，仅在确认本标签真正投递时占位）+ **双源 done 去重**（SSE done 与 uiSession done 同会话只弹一次）+ 同会话节流（`minIntervalMs`，默认 6s）。
 - 页面加载时已存在的待办补提醒一次；历史完成状态不补弹。
@@ -61,7 +61,11 @@ v0.4 起：host 半在线时以服务端配置为准（`/pharos/api/config`，�
 
 设置页位于 **设置 → 消息通知**（顶级设置分区；v0.4 起 React 渲染，2026-10-05 由 `settings.plugins.tab` 迁至 `settings.section`），覆盖全部配置项，另含：
 - **当轮统计卡片**（v0.5）：展示最近一轮的耗时 / tokens / 缓存命中率 / TPS（host 官方投影当轮 delta；无统计时隐藏）
-- **Webhook 渠道管理**：增删多渠道（企微/飞书/钉钉加签 + Bark / ntfy / Telegram Bot + 通用透传），支持展示最近失败记录（`GET /pharos/api/webhooks/failures`）
+- **Webhook 渠道管理**：增删多渠道（企微/飞书/钉钉加签 + Slack / Discord / Bark / ntfy / Telegram Bot + 通用透传），支持展示最近失败记录（`GET /pharos/api/webhooks/failures`）。
+  - Slack Incoming Webhook 需粘贴 `hooks.slack.com/services/...` 地址（自动转义 `mrkdwn` 并支持可选 Bearer Token）；Discord 需粘贴 `discord.com/api/webhooks/...` 地址（自动中和 `@everyone`/`@here`、禁用 `allowed_mentions` 并截断至 ≤2000 字符）。
+  - **SSRF 默认防护**：默认 `allowPrivateWebhookUrls: false`，会拦截回环/私网地址与解析到私网的域名，恒拦云元数据与 link-local 地址并禁用重定向；仅在你明确需要推送内网/本机自建服务（如内网 ntfy/Bark）时才开启 `allowPrivateWebhookUrls`，开启后仍恒拦云元数据与 link-local。
+- **通知收件箱与离开摘要**（v0.8.0）：host 内存保留最近 100 条非静默通知（**重启清空**），支持 `GET /pharos/api/inbox`、`POST /pharos/api/inbox/read`、`POST /pharos/api/inbox/digest`、`DELETE /pharos/api/inbox`。开启 `awayDigest` 后，安静时段结束会自动汇总未读抑制记录并推送摘要（若摘要被策略抑制则保留未读不误标已读）。
+- **`pharos_notify` Agent 主动通知工具**（v0.8.0，默认开启）：通过 `agentNotifyTool` 控制；启用时模型可主动调用 `pharos_notify({ message, title?, level? })` 向你发提醒，同会话 10 秒冷却（被策略抑制的调用不消耗冷却）。
 - **消息格式三档**（v0.6.2）：简洁（默认）/ 详细 / 自定义 —— 自定义档展开模板编辑区，可用 `{title}{note}{kind}{kindLabel}{summary}{duration}{tokens}{cache}{tps}{sessionId}{sessionTitle}{cwd}{branch}{workspace}{time}` 等变量自行排版。`generic` 通道默认剥离 `cwd`/`branch` 隐私字段（仅模板引用或 `includeLocation: true` 时保留）。模板里**每写一行就是消息里的一行**（渲染层会自动补钉钉要求的硬换行，无需写尾随空格）；旧版本的预设模板在打开设置页时会自动升级到当前写法。
 - **事件总开关与工作区 / 关键词路由规则**（v0.7.0）：可全局开关每类事件，或按 `cwdPattern` / `keyword` / `events` 路由到 `allow` / `desktop-only` / `webhooks-only` / `mute`（可限定目标 Webhook），同时覆盖 Host 与浏览器本地提醒。
 - **看门狗告警**（v0.7.0，默认关）：可配置 `stallMs`、`toolLoopThreshold`、`compactionLoopThreshold`、`compactionWindowMs`、`cooldownMs`，只提醒不终止任务。
@@ -114,6 +118,9 @@ window.__dshPharos.setConfig({
   workflowEvents: false,       // 工作流提醒（阶段/agent 事件；host 半，v0.6，默认关）
   workflowLog: false,          // 工作流日志（高频旁白，只进调试队列不弹通知；v0.6，默认关）
   hostNotify: false,           // v0.7.0：macOS (osascript) / Linux (notify-send) 主机原生通知
+  awayDigest: false,           // v0.8.0：安静时段结束时自动汇总未读抑制通知并推送摘要
+  allowPrivateWebhookUrls: false, // v0.8.0：是否允许向私网/回环地址发 Webhook（仍恒拦云元数据/link-local）
+  agentNotifyTool: true,       // v0.8.0：注册 pharos_notify 工具供 Agent 主动发提醒（同会话 10s 冷却）
   watchdog: {                  // v0.7.0：看门狗告警（只提醒不终止任务）
     enabled: false, stallMs: 300000, toolLoopThreshold: 5,
     compactionLoopThreshold: 3, compactionWindowMs: 600000, cooldownMs: 300000
@@ -179,7 +186,7 @@ lib/settings-view.js# 设置页规范源（内联进 client.js，改后运行 to
 
 从 GitHub 克隆本仓库开发（`git clone git@github.com:Leo-Cjw/dsh-pharos.git && cd dsh-pharos`，零依赖、无需安装）。
 
-- 冒烟测试：`node test/smoke.mjs`（Node ≥ 18；驱动真实 `lib/client.js`；v0.3 全量断言 + M1 组共 **460 项**：SSE 帧消费 / 双源与跨标签去重 / quiet hours / 子代理过滤 / 路由与看门狗 / toast 兜底 / 服务端配置优先 / test() 扩展 / 当轮统计 / **内联同步双向不变式与 `DEFAULT_CONFIG` key 全对齐锁** / **SSE 命名事件契约锁** / **跨文件静态契约锁**（HOST_KINDS ⊆ SSE_KINDS、TEXT.zh/en key 一致、TEST_KINDS ⊆ ALL_TEST_KINDS）/ **M1-L 测试按钮覆盖 workflow** / **M1-M 子代理 done 过滤** / **图标防漂移锁** / **v0.6.3 跳转会话组**）；host 半：`node test/host.test.mjs`（**660 项**：事件映射 / 投影与工作区分支 / 看门狗 / 路由与模板单趟替换 / Webhook 全渠道 / `hostNotify` / 鉴权 / 配置打码合并 / quiet hours / 帧去重）；**Windows 原生通道**：`node test/windows-notifications.test.mjs`（原生助手 / 安装器 / 前台交接 / 路由 / 生命周期 —— 含按 64 字符上限模拟「构造成功但原生不显示」的契约回归）。三者由 `npm test` 一并执行；GitHub Actions 在 Ubuntu / macOS / Windows 三平台运行同一套测试
+- 冒烟测试：`node test/smoke.mjs`（Node ≥ 18；驱动真实 `lib/client.js`；v0.3 全量断言 + M1 组共 **494 项**：SSE 帧消费 / 双源与跨标签去重 / quiet hours / 子代理过滤 / 路由与看门狗 / toast 兜底 / 服务端配置优先 / test() 扩展 / 当轮统计 / **内联同步双向不变式与 `DEFAULT_CONFIG` key 全对齐锁** / **SSE 命名事件契约锁** / **跨文件静态契约锁**（HOST_KINDS ⊆ SSE_KINDS、TEXT.zh/en key 一致、TEST_KINDS ⊆ ALL_TEST_KINDS）/ **M1-L 测试按钮覆盖 workflow** / **M1-M 子代理 done 过滤** / **图标防漂移锁** / **v0.6.3 跳转会话组**）；host 半：`node test/host.test.mjs`（**795 项**：事件映射 / 投影与工作区分支 / 看门狗 / 路由与模板单趟替换 / Webhook 全渠道与 SSRF 防护·业务错误·有界读体·脱敏 / 收件箱与摘要 / `pharos_notify` / `hostNotify` / 鉴权 / 配置打码合并 / quiet hours / 帧去重）；**Windows 原生通道**：`node test/windows-notifications.test.mjs`（原生助手 / 安装器 / 前台交接 / 路由 / 生命周期 —— 含按 64 字符上限模拟「构造成功但原生不显示」的契约回归）。三者由 `npm test` 一并执行；GitHub Actions 在 Ubuntu / macOS / Windows 三平台运行同一套测试
 - 发布流程：改 `lib/` 与 `package.json` → `node tools/sync-settings-view.mjs`（设置页视图内联进 client.js，`npm test` 前会自动执行）→ 跑测试 → 升版本 → `git push` + 打 tag → 在 DSH 插件市场 / CLI 更新安装 → 重启后控制台 `window.__dshPharos.test("attention"|"done"|"error")` 验证
 - **npm 发布流程**：[publish-npm.md](https://github.com/Leo-Cjw/dsh-pharos/blob/main/docs/publish-npm.md)（注册绕开网页拦截 / 2FA / Access Token / 已知坑）
 - **复盘文档**：[postmortem-0.6.3-nav.md](https://github.com/Leo-Cjw/dsh-pharos/blob/main/docs/postmortem-0.6.3-nav.md)（「点击通知不跳转会话」六轮排查的方法论：静默失败必须自带可观测性、观测代码要与被测代码同源、mock 保真度决定测试有效性）
@@ -198,8 +205,8 @@ lib/settings-view.js# 设置页规范源（内联进 client.js，改后运行 to
   - 图标：根目录 `icon.svg`（灯塔）经 `package.json` 的 `icon` 字段供给**插件卡片 / 组合包详情页 / 组件行**；设置导航那一行因 `settings.section` 无 icon 字段，由 `installSettingsNavIcon()` 按标签文本认领并换节点。两处共用同一几何（16 网格描边，与宿主 `ui-primitives` 图标契约一致：1.3 描边 / round cap / `currentColor`），`test/smoke.mjs` 的 M1-I 段锁 `icon.svg` ↔ 内联常量一致。
 - **host 半**（`lib/index.js` + `lib/host/*`，Electron 启动的 Node host 子进程）：
   - 订阅 `session/event`（`turn/end` 的 `reason.kind` 主信号 → done/error/interrupted/limit，`agent/error` / `agent/turn-stopping` / `agent/request-error` / `jobs` 双轨兜底），构造 PharosEvent 帧。`agent/request-error` 是 waterfall：先放行 `next()` 让官方图片 offload / 重试 / 压缩处理，仅在未被自动恢复时才通知（#54）；`approval/request`、`user-questions/request` 产出 host 侧 `needs-you` 帧（识别 DSH 0.3.0 CUA 限时审批），`deepseek-account/*` 产出账号告警，`lib/host/watchdog.js` 产出 `watchdog` 告警。
-  - `ctx.webServer.register`（同源路由，无独立端口）：`GET /pharos/api/stream`（SSE，25s 心跳）/ `POST /pharos/api/trigger`（远程触发，loopback 围栏 + `x-pharos-token`）/ `GET|PUT /pharos/api/config`（掩码语义 `***`=保留、`""`=清除）/ `GET /pharos/api/webhooks` / `GET /pharos/api/webhooks/failures`。
-  - 出站 webhook：企微/飞书/钉钉加签 + Bark / ntfy / Telegram Bot + 通用透传；5s 超时、指数退避重试、失败环形缓冲 50 条；受 quiet hours / events / 子代理分级过滤 / IM 托管会话去重 / 路由规则约束。
+  - `ctx.webServer.register`（同源路由，无独立端口）：`GET /pharos/api/stream`（SSE，25s 心跳）/ `POST /pharos/api/trigger`（远程触发，loopback 围栏 + `x-pharos-token`）/ `GET|PUT /pharos/api/config`（掩码语义 `***`=保留、`""`=清除）/ `GET /pharos/api/webhooks` / `GET /pharos/api/webhooks/failures` / `GET|DELETE /pharos/api/inbox` / `POST /pharos/api/inbox/read` / `POST /pharos/api/inbox/digest`。
+  - 出站 webhook：企微/飞书/钉钉加签 + Slack / Discord / Bark / ntfy / Telegram Bot + 通用透传；默认 SSRF 防护（拦截回环/私网与 DNS 解析结果，恒拦云元数据/link-local，禁用重定向）、5s 超时、16KB 有界响应读取、2xx 业务错误识别、指数退避重试、失败环形缓冲 50 条与 URL 脱敏；受 quiet hours / events / 子代理分级过滤 / IM 托管会话去重 / 路由规则约束。
 
 ## 对标社区插件：做到了什么 / 没做什么
 

@@ -2,6 +2,42 @@
 
 本文件记录 dsh-pharos 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.8.0] — 2026-12-24
+
+minor 版本：汇总 v0.7.0 之后合并的三批改动（PR #68、#69、#90）—— 通知收件箱与离开摘要、Slack/Discord 渠道与 SSRF 防护、`pharos_notify` Agent 主动通知工具、完整中英双语设置页与无障碍改进，以及 P0/高危 Webhook 安全可靠性修复。
+
+### 新增
+
+- **通知收件箱与离开摘要**（#65，PR #68）：
+  - 新增 `lib/host/inbox.js` 内存态环形收件箱（上限 100 条，重启清空）及 `GET /pharos/api/inbox`、`POST /pharos/api/inbox/read`、`POST /pharos/api/inbox/digest`、`DELETE /pharos/api/inbox` 路由；写接口校验 `Content-Type: application/json` 与同源 `Origin`。
+  - 新增 `awayDigest` 配置（默认关闭）：安静时段结束时自动汇总未读抑制记录并推送摘要。
+  - 被抑制的摘要返回 `delivered: false` 与 `reason`，保留未读状态不误标已读。
+- **Slack / Discord Webhook 与 SSRF 默认防护**（#66，PR #68）：
+  - 新增 Slack（`mrkdwn` 转义 + 可选 Bearer 头）与 Discord（中和 `@everyone`/`@here`、禁用 `allowed_mentions`、截断至 ≤2000 字符）出站适配器。
+  - 新增 `allowPrivateWebhookUrls`（默认 `false`）：默认拦截回环/私网地址并经 DNS 预校验阻断解析到私网的域名，恒拦云元数据与 link-local 地址；`fetch` 显式 `redirect: 'error'`；`sanitizeWebhookUrl` 脱敏失败缓冲中的 token。
+- **`pharos_notify` Agent 主动通知工具**（#67，PR #68）：
+  - 通过 `ctx.inject(['tools'])` 注册 `pharos_notify` 工具（`agentNotifyTool` 默认开启），支持 `message` / `title` / `level`，同会话 10s 冷却（被抑制的调用不消耗冷却）。
+  - 卸载时自动注销工具；`agentNotifyTool: false` 时不注册。
+- **设置页完整中英双语与无障碍改进**（#30、#31，PR #69）：
+  - 设置页全部文案、动态 notice 与重置确认框接入 `STR.zh`/`STR.en` 结构化翻译与占位符插值；`language: 'auto'` 下 Webhook `{kindLabel}` 跟随系统 locale。
+  - 表单控件补齐 `<label htmlFor>` 与可访问名称，移除重复 `aria-live`，尊重 `prefers-reduced-motion`。
+- **测试与工程文档**（#23、#7、#37，PR #69）：
+  - 补充 `frames.js` / `settings-view.js` 纯函数单测、真实 `node:http` 路由与错误码（400/403/404/405）测试及 React 渲染树 UI 断言。
+  - 格式化 `windows-notifications.js` 与 `notification-activation.js`；补齐 `docs/contract-m1.md` 运行时事实引注与 `CONTRIBUTING.md`。
+
+### 修复（P0 / 高危安全可靠性包，PR #90）
+
+- **主开关 `enabled=false` 泄漏 Webhook**（#70）：`emitWebhooks` 开头增加 `if (!cfg || cfg.enabled !== true) return;`，确保主开关关闭时全渠道静默。
+- **飞书自定义机器人加签算法错误**（#71）：改为官方规范 `HMAC-SHA256(key = timestamp + "\n" + secret, message = "")` Base64，钉钉加签保持不变。
+- **Webhook 2xx 业务错误静默吞掉**（#72）：对 `wecom` / `dingtalk` / `feishu` / `telegram` 读取有上限的 2xx 响应体并严格校验成功字段（`errcode === 0` / `code === 0` / `StatusCode === 0` / `ok === true`，兼容字符串 `"0"`）；截断、空响应、HTML/非 JSON、缺字段及流读取错误均判失败；配置类错误（企微 `93000`、钉钉 `310000`、飞书 `19021`/`19024`、Telegram HTTP/业务 `400`/`401`/`403`/`404`）立即失败不重试。
+- **失败响应整包 `res.text()` 内存放大**（#75）：改为 `readResponseTextBounded`（16KB 上限、精确边界 `buf.length > remaining` 避免误判 16384B、`reader.cancel()` 及时取消大流），非业务校验渠道 2xx 与 3xx 重定向路径取消无用 body。
+- **失败记录 URL 脱敏遗漏**（#76）：`sanitizeWebhookUrl(rawUrl, channel)` 补齐飞书 `/open-apis/bot/v2/hook/***`、Bark `/***`、ntfy `/***` 脱敏；无法解析的非法 URL 返回固定值 `'invalid-url'`。
+
+### 验证
+
+- `npm test`：smoke v0.3 10 条通知 / M1 **494 项** + host **795 项** + Windows 原生通道套件，本地 `TZ=UTC`、`TZ=Asia/Shanghai`、`LANG=en_US.UTF-8` 全通过；`sync-settings-view.mjs` 幂等检查通过。
+- **未验证**：真实飞书/企微/钉钉/Slack/Discord/Telegram 线上机器人端到端发送（无凭据）；真实 DSH 桌面端手工走查收件箱、双语设置页与 `pharos_notify`；`#73` DNS rebinding pin、`#74` 重试 `Retry-After` 与队列等剩余 issue 留在后续版本。
+
 ## [0.7.0] — 2026-12-22
 
 minor 里程碑版：汇总 v0.6.5 之后落地的四批改动（PR #57、#58、#62、#63）—— DSH 0.3.0 适配、看门狗告警、工作区/关键词路由、macOS/Linux 原生通知、Bark/ntfy/Telegram Webhook、子代理分级过滤、IM 去重以及 17 项 UX 与工程债清理。

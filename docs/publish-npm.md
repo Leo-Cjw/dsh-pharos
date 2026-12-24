@@ -1,6 +1,6 @@
 # 发布到 npm
 
-> 状态（2026-10-13）：**已发布** [`dsh-pharos@0.6.4`](https://www.npmjs.com/package/dsh-pharos)。
+> 状态（2026-12-24）：已发布 [`dsh-pharos@0.7.0`](https://www.npmjs.com/package/dsh-pharos)（2026-12-22）；当前仓库准备 `0.8.0`。
 > 首版由 `pnpm publish --access public` 走**浏览器设备授权**（输出一次性 URL + 二维码），
 > 不是 6 位 TOTP 码 —— 两种 2FA 交互形态都存在，别照搬另一种的命令。
 > 发布后 tarball 有约 1 分钟的 CDN 传播延迟（元数据先可见、`dist.tarball` 暂 404），
