@@ -3938,6 +3938,133 @@ if (webhook) {
   }
 }
 
+// ---- #79: 并发 PUT 不丢更新 + 坏 JSON 备份与 409 防静默覆盖 ----
+{
+  // A. 并发 update 串行化
+  const tmpDir79 = fs.mkdtempSync(path.join(os.tmpdir(), 'pharos-79-'));
+  const ctx79 = makeStubCtx();
+  ctx79.provide('profileContext', { name: 'p79', dir: tmpDir79 });
+  const s79 = store.createStore(ctx79);
+  try {
+    await s79.update({ sound: true, toast: true });
+    await Promise.all([
+      s79.update({ sound: false }),
+      s79.update({ toast: false }),
+    ]);
+    const disk = JSON.parse(fs.readFileSync(s79.getPath(), 'utf8'));
+    assert(s79.getConfig().sound === false && s79.getConfig().toast === false
+      && disk.sound === false && disk.toast === false,
+      `#79 并发 store.update 保留全部字段（cache=${JSON.stringify({ sound: s79.getConfig().sound, toast: s79.getConfig().toast })}, disk=${JSON.stringify({ sound: disk.sound, toast: disk.toast })}）`);
+  } finally {
+    s79.dispose();
+    fs.rmSync(tmpDir79, { recursive: true, force: true });
+  }
+
+  // B. 损坏 pharos.json 备份、去重、暴露 configLoadError、拒绝静默覆盖（409），支持 forceOverwriteCorrupt 且不落盘该标记
+  const setupFile = path.join(profileDir, 'pharos.json');
+  const rawCorrupt = '{"enabled":true,"webhooks":[{"url":"https://secret.example/hook"';
+  fs.writeFileSync(setupFile, rawCorrupt, 'utf8');
+  const ctxBad = makeStubCtx();
+  ctxBad.provide('profileContext', { name: profileName });
+  const disposeBad = apply(ctxBad, { dedupeMs: 0, watchdogIntervalMs: 0 });
+  materializeWebServer(ctxBad);
+  try {
+    const getRes = (await getConfig(ctxBad)).res;
+    const getJson = JSON.parse(getRes.body);
+    assert(getRes.state.status === 200 && getJson.configLoadError && typeof getJson.configLoadError.backupPath === 'string',
+      `#79 坏 JSON 启动后 GET /config 暴露 configLoadError 与 backupPath（实得 ${getRes.body.slice(0, 200)}）`);
+    assert(fs.existsSync(getJson.configLoadError.backupPath)
+      && fs.readFileSync(getJson.configLoadError.backupPath, 'utf8') === rawCorrupt,
+      '#79 损坏文件备份内容与原文一致');
+
+    // 同内容重启不应重复生成多份 .corrupt-* 备份
+    const loaded2 = store.loadFromDiskSyncDetailed(setupFile);
+    assert(loaded2.backupPath === getJson.configLoadError.backupPath,
+      '#79 相同损坏内容重启复用既有 .corrupt-* 备份不重复创建');
+
+    const putRes = (await putConfig(ctxBad, { toast: false })).res;
+    assert(putRes.state.status === 409 && fs.readFileSync(setupFile, 'utf8') === rawCorrupt,
+      `#79 损坏状态下普通 PUT 返回 409 且不覆盖原文件（status=${putRes.state.status}）`);
+
+    const forceRes = (await putConfig(ctxBad, { toast: false, forceOverwriteCorrupt: true })).res;
+    assert(forceRes.state.status === 200, `#79 forceOverwriteCorrupt=true 允许恢复写入（status=${forceRes.state.status}）`);
+    const diskAfter = JSON.parse(fs.readFileSync(setupFile, 'utf8'));
+    assert(!('forceOverwriteCorrupt' in diskAfter), '#79 forceOverwriteCorrupt 不会持久化到 pharos.json');
+    const afterGet = JSON.parse((await getConfig(ctxBad)).res.body);
+    assert(!afterGet.configLoadError && afterGet.toast === false, '#79 恢复写入后清除 configLoadError');
+  } finally {
+    disposeBad();
+    for (const name of fs.readdirSync(profileDir)) {
+      if (name.startsWith('pharos.json.corrupt-')) {
+        try { fs.unlinkSync(path.join(profileDir, name)); } catch { /* ignore */ }
+      }
+    }
+  }
+}
+
+// ---- #78: accepted vs delivered（无渠道/webhook 失败时不误标已读、pharos_notify 如实返回） ----
+{
+  // 0. pharos_notify deliveryPromise 超时上限：不阻塞 agent 30s，返回 delivery-timeout 且不消耗冷却
+  const agentTool = await import('../lib/host/agent-tool.js');
+  const timeoutTool = agentTool.createPharosNotifyTool({
+    getConfig: () => ({ agentNotifyTool: true }),
+    dispatch: () => ({ frame: { id: 'to-1' }, accepted: true, deliveryPromise: new Promise(() => {}) }),
+    deliveryTimeoutMs: 40,
+  });
+  const tStart = Date.now();
+  const tOut = await timeoutTool.execute({ message: 'slow' }, { agent: { id: 'PN-TO', session: { id: 'PN-TO' } } });
+  assert(tOut.ok === true && tOut.delivered === false && tOut.reason === 'delivery-timeout' && Date.now() - tStart < 500,
+    `#78 pharos_notify 等待 deliveryPromise 超时返回 delivery-timeout（${JSON.stringify(tOut)}）`);
+
+  // 1. 无 SSE、无 webhook、hostNotify 关 → digest 返回 delivered=false, reason='no-channel' 且保留未读
+  const { ctx, fetchStub, disposer } = setup({ dedupeMs: 0, watchdogIntervalMs: 0, hostNotifier: { supported: false, platform: 'linux', notify: async () => ({ ok: false }) } });
+  try {
+    await putConfig(ctx, { enabled: true, hostNotify: false, webhooks: [] });
+    fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'D78-1', header: { title: 'NoChannel' } } });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'D78-1', header: { title: 'NoChannel' } } });
+    await wait(20);
+    const d1 = JSON.parse((await callApi(ctx, '/pharos/api/inbox/digest', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: {},
+    }).done).body);
+    const g1 = JSON.parse((await callApi(ctx, '/pharos/api/inbox').done).body);
+    assert(d1.delivered === false && d1.reason === 'no-channel' && g1.unreadCount === 1,
+      `#78 无渠道时 digest 返回 delivered=false/no-channel 且保留未读（d=${JSON.stringify(d1)}, unread=${g1.unreadCount}）`);
+
+    // 2. pharos_notify 无渠道也返回 delivered=false, reason='no-channel' 且不消耗冷却
+    const registered = [];
+    const toolsCb = ctx.injects.get('tools');
+    if (typeof toolsCb === 'function') {
+      toolsCb({ tools: { register: (def) => { registered.push(def); return () => {}; } } });
+    }
+    const pn1 = await registered[0].execute({ message: 'hi' }, { agent: { id: 'PN78', session: { id: 'PN78' } } });
+    assert(pn1.ok === true && pn1.delivered === false && pn1.reason === 'no-channel',
+      `#78 pharos_notify 无渠道返回 delivered=false/no-channel（${JSON.stringify(pn1)}）`);
+
+    // 3. 配了 webhook 且返回 HTTP 302（重定向阻断、立即失败不重试）→ digest 返回 delivery-failed 且保留未读
+    fetchStub.reset();
+    fetchStub.setImpl(async () => ({ ok: false, status: 302, text: async () => '' }));
+    await putConfig(ctx, { webhooks: [{ id: 'w78', channel: 'generic', url: 'https://example.invalid/hook', enabled: true }] });
+    const d2 = JSON.parse((await callApi(ctx, '/pharos/api/inbox/digest', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: {},
+    }).done).body);
+    const g2 = JSON.parse((await callApi(ctx, '/pharos/api/inbox').done).body);
+    assert(d2.delivered === false && d2.reason === 'delivery-failed' && g2.unreadCount >= 1,
+      `#78 webhook 失败时 digest 返回 delivery-failed 且保留未读（d=${JSON.stringify(d2)}, unread=${g2.unreadCount}）`);
+
+    // 4. 配了 webhook 且返回 HTTP 200 → digest 返回 delivered=true 且标已读
+    fetchStub.reset();
+    fetchStub.setImpl(async () => ({ ok: true, status: 200, text: async () => '{}' }));
+    const d3 = JSON.parse((await callApi(ctx, '/pharos/api/inbox/digest', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: {},
+    }).done).body);
+    const g3 = JSON.parse((await callApi(ctx, '/pharos/api/inbox').done).body);
+    assert(d3.delivered === true && g3.unreadCount === 0,
+      `#78 webhook 成功时 digest 返回 delivered=true 且标记已读（d=${JSON.stringify(d3)}, unread=${g3.unreadCount}）`);
+  } finally {
+    disposer();
+  }
+}
+
 // ---- #73: BlockList 特殊地址段 + 零依赖 IP pin ----
 if (webhook) {
   for (const addr of ['224.0.0.1', '240.0.0.1', '198.18.0.1', 'ff02::1', 'fec0::1']) {
