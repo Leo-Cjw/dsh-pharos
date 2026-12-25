@@ -173,6 +173,7 @@ function setup({ dedupeMs, accountAlertCooldownMs, watchdogIntervalMs, hostNotif
     ...(watchdogIntervalMs !== undefined ? { watchdogIntervalMs } : {}),
     ...(hostNotifier !== undefined ? { hostNotifier } : {}),
     webhookLookup: webhookLookup ?? (async () => [{ address: '93.184.216.34', family: 4 }]),
+    webhookFetch: fetchStub,
   });
   materializeWebServer(ctx);
   return { ctx, fetchStub, disposer };
@@ -2086,6 +2087,7 @@ if (!stats) {
 
   // 重复 callId 去重
   fetchStub.reset();
+  fetchStub.setImpl(async () => fetchStub.okJson({ ok: true, errcode: 0 }));
   let nextDup = 0;
   approvalHandler(
     { callId: 'call-1', toolName: 'bash', reason: 'dup', agent: { id: 'S-APP', session: rootSess } },
@@ -2115,6 +2117,7 @@ if (!stats) {
   const uqHandler = ctx.handlers.get('user-questions/request');
   assert(typeof uqHandler === 'function', '#38 已订阅 user-questions/request');
   fetchStub.reset();
+  fetchStub.setImpl(async () => fetchStub.okJson({ ok: true, errcode: 0 }));
   let uqNext1 = 0;
   const uqRet1 = uqHandler(
     {
@@ -2135,6 +2138,7 @@ if (!stats) {
 
   // plan-review 识别
   fetchStub.reset();
+  fetchStub.setImpl(async () => fetchStub.okJson({ ok: true, errcode: 0 }));
   let uqNext2 = 0;
   uqHandler(
     {
@@ -2260,6 +2264,7 @@ if (!stats) {
     // 冷却期内（500ms > dedupeMs 20ms，但 < cooldown 1000ms）重复触发被抑制
     freezeDate(baseTs + 500);
     fetchStub.reset();
+    fetchStub.setImpl(() => fetchStub.okJson({ ok: true }));
     expiredH();
     await wait(40);
     assert(sseFrames(res).filter((f) => f.subtype === 'account-expired').length === 1 && fetchStub.calls.length === 0,
@@ -2276,6 +2281,7 @@ if (!stats) {
     // 冷却期过后（+1200ms >= 1000ms）允许再次告警
     freezeDate(baseTs + 1200);
     fetchStub.reset();
+    fetchStub.setImpl(() => fetchStub.okJson({ ok: true }));
     expiredH();
     await wait(50);
     assert(sseFrames(res).filter((f) => f.subtype === 'account-expired').length === 2 && fetchStub.calls.length === 1,
@@ -2348,6 +2354,7 @@ if (!stats) {
     // 2) 开启 scheduleBypassQuietHours=true → 定时任务穿透，普通任务仍被拦截
     await putConfig(ctx, { scheduleBypassQuietHours: true });
     fetchStub.reset();
+    fetchStub.setImpl(() => fetchStub.okJson({ ok: true }));
     const schSess2 = { id: 'SCH-2', header: {}, events: [{ type: 'session/title', data: { title: '夜间备份' } }] };
     // 测试另一种顺序：turn/start 先到，再收到 user/message(schedule)
     fireSessionEvent(ctx, { type: 'turn/start', session: schSess2 });
@@ -2359,6 +2366,7 @@ if (!stats) {
 
     // 普通非定时任务在 scheduleBypassQuietHours=true 下仍被拦截
     fetchStub.reset();
+    fetchStub.setImpl(() => fetchStub.okJson({ ok: true }));
     const normSess = { id: 'NORM-1', header: {} };
     fireSessionEvent(ctx, { type: 'user/message', session: normSess, source: { kind: 'user' } });
     fireSessionEvent(ctx, { type: 'turn/start', session: normSess });
@@ -2370,6 +2378,7 @@ if (!stats) {
 
     // 3) 兜底信号（agent/error、agent/status idle）同样透传 scheduled=true
     fetchStub.reset();
+    fetchStub.setImpl(() => fetchStub.okJson({ ok: true }));
     const schErrSess = { id: 'SCH-ERR', header: {} };
     fireSessionEvent(ctx, { type: 'user/message', session: schErrSess, source: { kind: 'schedule' } });
     fireSessionEvent(ctx, { type: 'turn/start', session: schErrSess });
@@ -3927,6 +3936,242 @@ if (webhook) {
     assert(res.status === expectStatus,
       `PR#90-5 ${label} → ${expectStatus}（实得 ${res.status}, err=${sender.listFailures()[0]?.error}）`);
   }
+}
+
+// ---- #73: BlockList 特殊地址段 + 零依赖 IP pin ----
+if (webhook) {
+  for (const addr of ['224.0.0.1', '240.0.0.1', '198.18.0.1', 'ff02::1', 'fec0::1']) {
+    assert(webhook.validateWebhookIp(addr, { allowPrivate: false }).ok === false,
+      `#73 默认拦截特殊/组播/保留地址: ${addr}`);
+  }
+  const f73 = { id: 'f73', kind: 'done', sessionId: 'S73', sessionTitle: 'Pin', note: 'pin', ts: 1700000000000 };
+  let receivedHost = '';
+  let hits = 0;
+  const http = await import('node:http');
+  const server = http.createServer((req, res) => {
+    hits++;
+    receivedHost = String(req.headers.host || '');
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  try {
+    // Default production path (no fetchImpl, no special flag): always uses pinnedHttpRequest
+    const sender = webhook.createWebhookSender({
+      lookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
+      maxRetries: 0, timeoutMs: 2000,
+    });
+    const res = await sender.send(
+      { id: 'pin-ok', channel: 'generic', url: `http://pinned-test.invalid:${port}/hook` },
+      f73,
+      { config: { allowPrivateWebhookUrls: true } },
+    );
+    assert(res.status === 'sent' && hits === 1 && receivedHost === `pinned-test.invalid:${port}`,
+      `#73 默认路径 pinnedHttpRequest 连接固定 IP 且保留 Host 头（status=${res.status}, hits=${hits}, host=${receivedHost}）`);
+    sender.dispose();
+
+    // Multi-IP fallback: unreachable ::1 first, reachable IPv4 127.0.0.1 second → retry rotates and succeeds
+    hits = 0;
+    const senderMulti = webhook.createWebhookSender({
+      lookupImpl: async () => [{ address: '::1', family: 6 }, { address: '127.0.0.1', family: 4 }],
+      maxRetries: 1, backoffMs: 1, timeoutMs: 2000,
+    });
+    const resMulti = await senderMulti.send(
+      { id: 'pin-multi', channel: 'generic', url: `http://multi-test.invalid:${port}/hook` },
+      f73,
+      { config: { allowPrivateWebhookUrls: true } },
+    );
+    assert(resMulti.status === 'sent' && hits === 1,
+      `#73 多地址回退：首个地址不可达时重试轮换到下一个已校验地址（status=${resMulti.status}, attempts=${resMulti.attempts}, hits=${hits}）`);
+    senderMulti.dispose();
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+// ---- #74: 4xx 不重试 / Retry-After / Telegram retry_after / jitter ----
+if (webhook) {
+  const f74 = { id: 'frame-74-uuid', kind: 'done', sessionId: 'S74', sessionTitle: 'Retry', note: 'retry', ts: 1700000000000 };
+  const pubLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  for (const status of [400, 401, 403, 404, 422]) {
+    let calls = 0;
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => { calls++; return { ok: false, status, text: async () => 'bad' }; },
+      lookupImpl: pubLookup,
+      maxRetries: 3, backoffMs: 1, timeoutMs: 500,
+    });
+    const res = await sender.send({ id: `no-retry-${status}`, channel: 'generic', url: 'https://example.invalid/hook' }, f74);
+    assert(res.status === 'failed' && res.attempts === 1 && calls === 1,
+      `#74 HTTP ${status} 不重试（attempts=${res.attempts}, calls=${calls}）`);
+  }
+  {
+    let calls = 0;
+    const waits = [];
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => {
+        calls++;
+        if (calls === 1) {
+          return { ok: false, status: 429, headers: { get: (k) => (k.toLowerCase() === 'retry-after' ? '30' : null) }, text: async () => 'rate limited' };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+      lookupImpl: pubLookup,
+      delayImpl: async (ms) => { waits.push(ms); },
+      maxRetries: 3, backoffMs: 1000, randomImpl: () => 0.5, timeoutMs: 500,
+    });
+    const res = await sender.send({ id: 'ra-30', channel: 'generic', url: 'https://example.invalid/hook' }, f74);
+    assert(res.status === 'sent' && res.attempts === 2 && waits[0] >= 30000,
+      `#74 Retry-After: 30 使下次重试不早于 30s（waits=${JSON.stringify(waits)}）`);
+  }
+  {
+    let calls = 0;
+    const waits = [];
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => {
+        calls++;
+        if (calls === 1) {
+          return { ok: false, status: 429, headers: { get: () => null }, text: async () => JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 12 } }) };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+      },
+      lookupImpl: pubLookup,
+      delayImpl: async (ms) => { waits.push(ms); },
+      maxRetries: 3, backoffMs: 1000, randomImpl: () => 0.5, timeoutMs: 500,
+    });
+    const res = await sender.send({ id: 'tg-ra', channel: 'telegram', url: 'https://api.telegram.org/bot123:SEC/sendMessage' }, f74);
+    assert(res.status === 'sent' && waits[0] >= 12000,
+      `#74 Telegram retry_after=12 使下次重试不早于 12s（waits=${JSON.stringify(waits)}）`);
+  }
+  {
+    let calls = 0;
+    const waits = [];
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => {
+        calls++;
+        if (calls === 1) return { ok: false, status: 503, text: async () => 'busy' };
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+      lookupImpl: pubLookup,
+      delayImpl: async (ms) => { waits.push(ms); },
+      maxRetries: 3, backoffMs: 100, randomImpl: () => 0.5, timeoutMs: 500,
+    });
+    const res = await sender.send({ id: 'jitter', channel: 'generic', url: 'https://example.invalid/hook' }, f74);
+    assert(res.status === 'sent' && waits[0] === 112,
+      `#74 指数退避带单调 jitter（random=0.5 → 112ms，实得 ${waits[0]}）`);
+  }
+}
+
+// ---- #77: per-webhook FIFO 队列、全局并发上限、dispose 取消在途重试 ----
+if (webhook) {
+  const pubLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  // 同 webhook FIFO 串行 + 慢帧不超车
+  {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const order = [];
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async (_url, opts) => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        const body = JSON.parse(opts.body);
+        const ms = body.id === 'slow-0' ? 80 : 5;
+        await new Promise((r) => setTimeout(r, ms));
+        order.push(body.id);
+        inFlight--;
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+      lookupImpl: pubLookup,
+      maxRetries: 0, backoffMs: 1, timeoutMs: 500,
+    });
+    const wh = { id: 'fifo-wh', channel: 'generic', url: 'https://example.invalid/fifo' };
+    await Promise.all([
+      sender.send(wh, { id: 'slow-0', kind: 'done', sessionId: 'S', note: '0' }),
+      ...Array.from({ length: 19 }, (_, i) => sender.send(wh, { id: `fast-${i + 1}`, kind: 'done', sessionId: 'S', note: String(i + 1) })),
+    ]);
+    assert(maxInFlight === 1 && order[0] === 'slow-0' && order[1] === 'fast-1' && order.length === 20,
+      `#77 同 webhook 20 并发严格 FIFO 串行（maxInFlight=${maxInFlight}, first2=${order.slice(0, 2).join(',')}, len=${order.length}）`);
+  }
+  // 跨 webhook 全局并发上限 <= 4
+  {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 30));
+        inFlight--;
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+      lookupImpl: pubLookup,
+      maxConcurrent: 4, maxRetries: 0, backoffMs: 1, timeoutMs: 500,
+    });
+    await Promise.all(Array.from({ length: 12 }, (_, i) => sender.send(
+      { id: `wh-${i}`, channel: 'generic', url: `https://example.invalid/h${i}` },
+      { id: `f-${i}`, kind: 'done', sessionId: 'S', note: String(i) },
+    )));
+    assert(maxInFlight <= 4, `#77 跨 webhook 全局并发上限 <= 4（实得 ${maxInFlight}）`);
+  }
+  // dispose 取消在途重试
+  {
+    let calls = 0;
+    const sender = webhook.createWebhookSender({
+      fetchImpl: async () => {
+        calls++;
+        return { ok: false, status: 500, text: async () => 'err' };
+      },
+      lookupImpl: pubLookup,
+      maxRetries: 3, backoffMs: 200, timeoutMs: 500,
+    });
+    const p = sender.send({ id: 'disp-wh', channel: 'generic', url: 'https://example.invalid/d' }, { id: 'fd', kind: 'done', sessionId: 'S', note: 'd' });
+    await new Promise((r) => setTimeout(r, 40));
+    const callsAtDispose = calls;
+    sender.dispose();
+    const res = await p;
+    await new Promise((r) => setTimeout(r, 260));
+    assert(res.status === 'cancelled' && calls === callsAtDispose,
+      `#77 dispose 后停止在途重试（status=${res.status}, atDispose=${callsAtDispose}, after=${calls}）`);
+  }
+}
+
+// ---- #80: 企微 4096B / Telegram 4096 字符 / ntfy X-Title / Discord 码点上限 ----
+if (webhook) {
+  const bigZh = '汉'.repeat(5000);
+  const wcReq = webhook.buildWebhookRequest(
+    { channel: 'wecom', url: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k', template: '{note}' },
+    { id: 'f80', kind: 'done', sessionTitle: 'Big', note: bigZh },
+  );
+  const wcBytes = Buffer.byteLength(wcReq.body.markdown.content, 'utf8');
+  assert(wcBytes <= 4096, `#80 WeCom 内容 UTF-8 字节 <= 4096（实得 ${wcBytes}）`);
+
+  const tgReq = webhook.buildWebhookRequest(
+    { channel: 'telegram', url: 'https://api.telegram.org/bot123:SEC/sendMessage', template: '{note}' },
+    { id: 'f80', kind: 'done', sessionTitle: 'TG <Title>', note: `${'🚀'.repeat(2500)} <&> ${'a'.repeat(3000)}` },
+  );
+  const tgPlain = tgReq.body.text
+    .replace(/<\/?b>/g, '')
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&amp;', '&');
+  assert(tgReq.body.text.startsWith('<b>') && tgReq.body.text.includes('</b>\n') && Array.from(tgPlain).length <= 4096,
+    `#80 Telegram 保持 HTML 配对且解析后 <= 4096 码点（实得 ${Array.from(tgPlain).length}）`);
+
+  const ntfyReq = webhook.buildWebhookRequest(
+    { channel: 'ntfy', url: 'https://ntfy.sh/topic', template: '{note}' },
+    { id: 'f80', kind: 'done', sessionTitle: '标'.repeat(1000), note: 'ok' },
+  );
+  const xTitleBytes = Buffer.byteLength(ntfyReq.headers['X-Title'], 'utf8');
+  assert(xTitleBytes <= 1024, `#80 ntfy X-Title <= 1024B（实得 ${xTitleBytes}）`);
+
+  const dcReq = webhook.buildWebhookRequest(
+    { channel: 'discord', url: 'https://discord.com/api/webhooks/1/tok', template: '{note}' },
+    { id: 'f80', kind: 'done', sessionTitle: '', note: 'hi ' + '🚀'.repeat(2500) },
+  );
+  const dcNoPairs = dcReq.body.content.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '');
+  assert(Array.from(dcReq.body.content).length === 2000 && !/[\uD800-\uDFFF]/.test(dcNoPairs),
+    `#80 Discord === 2000 码点且不切断代理对（实得 ${Array.from(dcReq.body.content).length}）`);
 }
 
 console.log(failed === 0
