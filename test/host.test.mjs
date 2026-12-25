@@ -3951,15 +3951,9 @@ if (webhook) {
     fs.rmSync(tmpDir79, { recursive: true, force: true });
   }
 
-  // B. 损坏 pharos.json 备份、暴露 configLoadError、拒绝静默覆盖（409），支持 forceOverwriteCorrupt
-  const tmpDirBad = fs.mkdtempSync(path.join(os.tmpdir(), 'pharos-79-bad-'));
-  const badFile = path.join(tmpDirBad, 'pharos.json');
-  const rawCorrupt = '{"enabled":true,"webhooks":[{"url":"https://secret.example/hook"';
-  fs.writeFileSync(badFile, rawCorrupt, 'utf8');
-  const { ctx, disposer } = setup({ dedupeMs: 0, watchdogIntervalMs: 0, profileContext: { name: 'p79bad', dir: tmpDirBad } });
-  // Write corrupt file directly into the setup profileDir so routes use it
-  disposer();
+  // B. 损坏 pharos.json 备份、去重、暴露 configLoadError、拒绝静默覆盖（409），支持 forceOverwriteCorrupt 且不落盘该标记
   const setupFile = path.join(profileDir, 'pharos.json');
+  const rawCorrupt = '{"enabled":true,"webhooks":[{"url":"https://secret.example/hook"';
   fs.writeFileSync(setupFile, rawCorrupt, 'utf8');
   const ctxBad = makeStubCtx();
   ctxBad.provide('profileContext', { name: profileName });
@@ -3974,22 +3968,45 @@ if (webhook) {
       && fs.readFileSync(getJson.configLoadError.backupPath, 'utf8') === rawCorrupt,
       '#79 损坏文件备份内容与原文一致');
 
+    // 同内容重启不应重复生成多份 .corrupt-* 备份
+    const loaded2 = store.loadFromDiskSyncDetailed(setupFile);
+    assert(loaded2.backupPath === getJson.configLoadError.backupPath,
+      '#79 相同损坏内容重启复用既有 .corrupt-* 备份不重复创建');
+
     const putRes = (await putConfig(ctxBad, { toast: false })).res;
     assert(putRes.state.status === 409 && fs.readFileSync(setupFile, 'utf8') === rawCorrupt,
       `#79 损坏状态下普通 PUT 返回 409 且不覆盖原文件（status=${putRes.state.status}）`);
 
     const forceRes = (await putConfig(ctxBad, { toast: false, forceOverwriteCorrupt: true })).res;
     assert(forceRes.state.status === 200, `#79 forceOverwriteCorrupt=true 允许恢复写入（status=${forceRes.state.status}）`);
+    const diskAfter = JSON.parse(fs.readFileSync(setupFile, 'utf8'));
+    assert(!('forceOverwriteCorrupt' in diskAfter), '#79 forceOverwriteCorrupt 不会持久化到 pharos.json');
     const afterGet = JSON.parse((await getConfig(ctxBad)).res.body);
     assert(!afterGet.configLoadError && afterGet.toast === false, '#79 恢复写入后清除 configLoadError');
   } finally {
     disposeBad();
-    fs.rmSync(tmpDirBad, { recursive: true, force: true });
+    for (const name of fs.readdirSync(profileDir)) {
+      if (name.startsWith('pharos.json.corrupt-')) {
+        try { fs.unlinkSync(path.join(profileDir, name)); } catch { /* ignore */ }
+      }
+    }
   }
 }
 
 // ---- #78: accepted vs delivered（无渠道/webhook 失败时不误标已读、pharos_notify 如实返回） ----
 {
+  // 0. pharos_notify deliveryPromise 超时上限：不阻塞 agent 30s，返回 delivery-timeout 且不消耗冷却
+  const agentTool = await import('../lib/host/agent-tool.js');
+  const timeoutTool = agentTool.createPharosNotifyTool({
+    getConfig: () => ({ agentNotifyTool: true }),
+    dispatch: () => ({ frame: { id: 'to-1' }, accepted: true, deliveryPromise: new Promise(() => {}) }),
+    deliveryTimeoutMs: 40,
+  });
+  const tStart = Date.now();
+  const tOut = await timeoutTool.execute({ message: 'slow' }, { agent: { id: 'PN-TO', session: { id: 'PN-TO' } } });
+  assert(tOut.ok === true && tOut.delivered === false && tOut.reason === 'delivery-timeout' && Date.now() - tStart < 500,
+    `#78 pharos_notify 等待 deliveryPromise 超时返回 delivery-timeout（${JSON.stringify(tOut)}）`);
+
   // 1. 无 SSE、无 webhook、hostNotify 关 → digest 返回 delivered=false, reason='no-channel' 且保留未读
   const { ctx, fetchStub, disposer } = setup({ dedupeMs: 0, watchdogIntervalMs: 0, hostNotifier: { supported: false, platform: 'linux', notify: async () => ({ ok: false }) } });
   try {
