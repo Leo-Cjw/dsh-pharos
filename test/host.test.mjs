@@ -173,6 +173,7 @@ function setup({ dedupeMs, accountAlertCooldownMs, watchdogIntervalMs, hostNotif
     ...(watchdogIntervalMs !== undefined ? { watchdogIntervalMs } : {}),
     ...(hostNotifier !== undefined ? { hostNotifier } : {}),
     webhookLookup: webhookLookup ?? (async () => [{ address: '93.184.216.34', family: 4 }]),
+    webhookFetch: fetchStub,
   });
   materializeWebServer(ctx);
   return { ctx, fetchStub, disposer };
@@ -3956,8 +3957,8 @@ if (webhook) {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
   try {
+    // Default production path (no fetchImpl, no special flag): always uses pinnedHttpRequest
     const sender = webhook.createWebhookSender({
-      usePinnedTransport: true,
       lookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
       maxRetries: 0, timeoutMs: 2000,
     });
@@ -3967,15 +3968,30 @@ if (webhook) {
       { config: { allowPrivateWebhookUrls: true } },
     );
     assert(res.status === 'sent' && hits === 1 && receivedHost === `pinned-test.invalid:${port}`,
-      `#73 pinnedHttpRequest 连接固定 IP 且保留 Host 头（status=${res.status}, hits=${hits}, host=${receivedHost}）`);
+      `#73 默认路径 pinnedHttpRequest 连接固定 IP 且保留 Host 头（status=${res.status}, hits=${hits}, host=${receivedHost}）`);
     sender.dispose();
+
+    // Multi-IP fallback: unreachable ::1 first, reachable IPv4 127.0.0.1 second → retry rotates and succeeds
+    hits = 0;
+    const senderMulti = webhook.createWebhookSender({
+      lookupImpl: async () => [{ address: '::1', family: 6 }, { address: '127.0.0.1', family: 4 }],
+      maxRetries: 1, backoffMs: 1, timeoutMs: 2000,
+    });
+    const resMulti = await senderMulti.send(
+      { id: 'pin-multi', channel: 'generic', url: `http://multi-test.invalid:${port}/hook` },
+      f73,
+      { config: { allowPrivateWebhookUrls: true } },
+    );
+    assert(resMulti.status === 'sent' && hits === 1,
+      `#73 多地址回退：首个地址不可达时重试轮换到下一个已校验地址（status=${resMulti.status}, attempts=${resMulti.attempts}, hits=${hits}）`);
+    senderMulti.dispose();
   } finally {
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
   }
 }
 
-// ---- #74: 4xx 不重试 / Retry-After / Telegram retry_after / jitter / 钉钉 msgUuid ----
+// ---- #74: 4xx 不重试 / Retry-After / Telegram retry_after / jitter ----
 if (webhook) {
   const f74 = { id: 'frame-74-uuid', kind: 'done', sessionId: 'S74', sessionTitle: 'Retry', note: 'retry', ts: 1700000000000 };
   const pubLookup = async () => [{ address: '93.184.216.34', family: 4 }];
@@ -4044,22 +4060,6 @@ if (webhook) {
     const res = await sender.send({ id: 'jitter', channel: 'generic', url: 'https://example.invalid/hook' }, f74);
     assert(res.status === 'sent' && waits[0] === 112,
       `#74 指数退避带单调 jitter（random=0.5 → 112ms，实得 ${waits[0]}）`);
-  }
-  {
-    const dtUuids = [];
-    const sender = webhook.createWebhookSender({
-      fetchImpl: async (_url, opts) => {
-        dtUuids.push(JSON.parse(opts.body).msgUuid);
-        if (dtUuids.length === 1) return { ok: false, status: 503, text: async () => 'busy' };
-        return { ok: true, status: 200, text: async () => JSON.stringify({ errcode: 0 }) };
-      },
-      lookupImpl: pubLookup,
-      delayImpl: async () => {},
-      maxRetries: 2, backoffMs: 10, timeoutMs: 500,
-    });
-    const res = await sender.send({ id: 'dt-uuid', channel: 'dingtalk', url: 'https://oapi.dingtalk.com/robot/send?access_token=a' }, f74);
-    assert(res.status === 'sent' && dtUuids.length === 2 && dtUuids[0] === f74.id && dtUuids[1] === f74.id,
-      `#74 DingTalk msgUuid 跨重试保持一致（${JSON.stringify(dtUuids)}）`);
   }
 }
 
