@@ -1449,7 +1449,7 @@ if (!m1Ready) {
       //    整个 smoke 直接崩而不是断言失败）。改为**整块提取**：从第一个预设常量到
       //    templateOfPreset 结束，一次性求值，只注入它唯一的外部依赖 asArray。
       const blockStart = src.indexOf('var TEMPLATE_PRESET_CONCISE =');
-      const blockEnd = braceEnd(src.indexOf('function templateOfPreset(p) {'));
+      const blockEnd = braceEnd(src.indexOf('function templateOfPreset(p, channel) {'));
       m1a(blockStart > 0 && blockEnd > blockStart, '能定位「预设常量 + 归一化 + 判定」整块代码');
       const asArray = (v) => (Array.isArray(v) ? v : (v == null ? [] : [v]));
       const P = new Function('asArray', `${src.slice(blockStart, blockEnd)};
@@ -1549,7 +1549,7 @@ if (!m1Ready) {
         '有自定义档专属起手式常量（与两个预设都不同）');
       m1a(/var isPresetText = cur === "" \|\| presetKindOf\(cur\) !== "custom";/.test(codeOnly),
         '用归一化归类判断「当前内容是否预设原文」（比逐个比对常量更耐改）');
-      m1a(/isPresetText \? TEMPLATE_PRESET_CUSTOM_SEED : row\.template/.test(codeOnly),
+      m1a(/isPresetText \? seedTpl : row\.template/.test(codeOnly),
         '自定义内容来源：非预设原文时保留用户已写内容（不套用起手式）');
       m1a(codeOnly.includes('var [customDraft, setCustomDraft] = useState({})'),
         '有 customDraft 草稿状态（切去预设再切回自定义不丢稿）');
@@ -1565,7 +1565,7 @@ if (!m1Ready) {
         }
         const branch = end < 0 ? '' : codeOnly.slice(at, end + 1);
         m1a(branch.includes('customDraft[row._key]'), '切自定义时读取该行的 customDraft 草稿');
-        m1a(branch.includes('isPresetText ? TEMPLATE_PRESET_CUSTOM_SEED : row.template'),
+        m1a(branch.includes('isPresetText ? seedTpl : row.template'),
           '草稿为空时才回落到「起手式 / 保留当前内容」');
         m1a(/updateRow\(row\._key, \{ template: next \}\);/.test(branch), '自定义分支最终写入 next');
         m1a(!/if \(isPresetText\) updateRow\(row\._key, \{ template: TEMPLATE_PRESET_CUSTOM_SEED \}\);/.test(branch)
@@ -1573,14 +1573,14 @@ if (!m1Ready) {
           '不再是无条件套用起手式（草稿优先）');
       }
       m1a(/setCustomDraft\(function \(m\)/.test(codeOnly), '编辑模板时记录草稿');
-      m1a(codeOnly.includes('templateOfPreset(p.id)') && /function templateOfPreset\(p\)[\s\S]{0,300}?TEMPLATE_PRESET_CUSTOM_SEED/.test(codeOnly),
+      m1a(codeOnly.includes('templateOfPreset(p.id, ch)') && /function templateOfPreset\(p, channel\)[\s\S]{0,600}?TEMPLATE_PRESET_CUSTOM_SEED/.test(codeOnly),
         'templateOfPreset 认识 custom 分支');
       // 「简洁」恢复按钮已按用户要求移除
       m1a(!/debugLog\("已恢复简洁预设"\)/.test(codeOnly), '模板编辑区的「简洁」按钮已移除');
     }
     m1a(codeOnly.includes('"data-pharos-preset": p.id'), '每档带 data-pharos-preset（便于定位/测试）');
     // 切预设时写入对应模板常量
-    m1a(codeOnly.includes('updateRow(row._key, { template: templateOfPreset(p.id) })'),
+    m1a(codeOnly.includes('updateRow(row._key, { template: templateOfPreset(p.id, ch) })'),
       '切预设档即写入对应模板内容（单一数据源，无双份状态）');
     m1a(codeOnly.includes('.pharos-radio-row{'), '有 radio 行的 CSS（三档横排）');
   }
@@ -2747,7 +2747,7 @@ if (!m1Ready) {
       };
       const cleanupMount = sb.exports.mountSettingsSection(
         { get: (k) => (k === 'slots' ? slots : undefined) },
-        { configApi: { debug: () => fakeDebug } },
+        { configApi: { config: () => ({ language: 'zh' }), debug: () => fakeDebug } },
       );
       const healthEntry = registered.find((r) => r.opts.name === 'plugins.detail.section');
       m1a(!!healthEntry && healthEntry.opts.id === 'dsh-pharos-health' && healthEntry.opts.order === 50,
@@ -2765,8 +2765,8 @@ if (!m1Ready) {
       m1a(bundleCard !== null && bundleCard.props.className === 'pharos-health-card'
         && bundleCard.props['data-pharos-theme'] === 'dark',
         'Issue #46: bundle subject (dsh-pharos) 渲染健康卡片并支持 useTheme');
-      m1a(jsonBundle.includes('Pharos 运行态健康检查') && jsonBundle.includes('granted')
-        && jsonBundle.includes('open') && jsonBundle.includes('server')
+      m1a(jsonBundle.includes('Pharos 运行态健康检查') && jsonBundle.includes('已授权')
+        && jsonBundle.includes('已连接') && jsonBundle.includes('主机配置')
         && jsonBundle.includes('已启用') && jsonBundle.includes('42'),
         'Issue #46: 健康卡片包含权限/SSE/配置来源/Windows原生通道/帧数状态');
       m1a(rowCard !== null && itemCard !== null,
@@ -3430,6 +3430,198 @@ if (!m1Ready) {
       m1a(!r31.context.document.title.includes('🔔 需要你 · '),
         `#31 prefers-reduced-motion 下清除 pending 后移除 🔔 标记（title=${JSON.stringify(r31.context.document.title)}）`);
       ui31.teardown();
+
+      // #85: inbox loading / error / offline states + retry button + disabled actions
+      {
+        const renderWithState = (overrides) => {
+          let idx = 0;
+          reactMock.useState = (init) => {
+            const i = idx++;
+            const val = Object.prototype.hasOwnProperty.call(overrides, i)
+              ? overrides[i]
+              : (typeof init === 'function' ? init() : init);
+            return [val, () => {}];
+          };
+          return internals.PharosSettingsView();
+        };
+        const dc = internals.defaultConfig();
+        const collectText = (root) => {
+          const out = [];
+          const w = (n) => {
+            if (n === null || n === undefined || typeof n === 'boolean') return;
+            if (typeof n === 'string' || typeof n === 'number') { out.push(String(n)); return; }
+            if (Array.isArray(n)) { n.forEach(w); return; }
+            if (typeof n === 'object') {
+              if (n.children !== undefined) w(n.children);
+              else if (n.props && n.props.children !== undefined) w(n.props.children);
+            }
+          };
+          w(root);
+          return out.join(' ');
+        };
+        const findAll = (root, pred, acc = []) => {
+          if (!root || typeof root !== 'object') return acc;
+          if (Array.isArray(root)) { root.forEach((c) => findAll(c, pred, acc)); return acc; }
+          if (pred(root)) acc.push(root);
+          if (root.children !== undefined) findAll(root.children, pred, acc);
+          else if (root.props && root.props.children !== undefined) findAll(root.props.children, pred, acc);
+          return acc;
+        };
+        const baseCfg = { ...dc, language: 'en' };
+        // useState indices: 0 cfg, 1 webhooks, 2 hostState, 3 notice, 4 saving, 5 debugLines, 6 tokenMode, 7 tokenDraft, 8 webhookFailures,
+        // 9 resetUndo, 10 notifPerm, 11 nativeCapable, 12 hostNotifySupported, 13 hostPlatform, 14 inboxItems, 15 inboxUnread,
+        // 16 customRows, 17 customDraft, 18 stats, 19 configLoadError, 20 inboxState, 21 inboxBusy
+        const loadingTree = renderWithState({ 0: baseCfg, 1: [], 2: 'ok', 14: [], 20: 'loading', 21: false });
+        const loadingTxt = collectText(loadingTree);
+        m1a(loadingTxt.includes('Loading inbox') && !loadingTxt.includes('No notifications recorded'),
+          '#85 收件箱 loading 态显示载入文案且不显示空态');
+
+        const errTree = renderWithState({ 0: baseCfg, 1: [], 2: 'ok', 14: [], 20: 'error', 21: false });
+        const errTxt = collectText(errTree);
+        m1a(errTxt.includes('Failed to load inbox') && errTxt.includes('Retry') && !errTxt.includes('No notifications recorded'),
+          '#85 收件箱 error 态显示失败与重试按钮且不显示空态');
+
+        const offlineTree = renderWithState({ 0: baseCfg, 1: [], 2: 'offline', 14: [], 20: 'error', 21: false });
+        const offlineTxt = collectText(offlineTree);
+        m1a(offlineTxt.includes('Host offline; inbox unavailable.') && !offlineTxt.includes('No notifications recorded'),
+          '#85 收件箱 host offline 态显示离线文案且不显示空态');
+
+        const busyTree = renderWithState({ 0: baseCfg, 1: [], 2: 'ok', 14: [], 20: 'ok', 21: true });
+        const inboxCard = findAll(busyTree, (n) => n.props && n.props['data-pharos-section'] === 'inbox')[0];
+        const inboxBtns = findAll(inboxCard, (n) => n.type === 'button');
+        m1a(inboxBtns.length === 4 && inboxBtns.every((b) => b.props.disabled === true),
+          '#85 inboxBusy=true 时收件箱操作按钮全部禁用');
+
+        // #92: Slack / Discord 默认模板不含 ### / **，且 Discord 隐藏 Secret 输入框
+        const whRows = [
+          { _key: 's1', id: 's1', name: 'Slack', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '', _secretDirty: false, events: [], enabled: true, template: '### {title}\n\n**{note}**\n\n{summary}\n{time}' },
+          { _key: 'd1', id: 'd1', name: 'Discord', channel: 'discord', url: 'https://discord.com/api/webhooks/1/tok', secret: '', _secretDirty: false, events: [], enabled: true, template: '### {title}\n\n**{note}**\n\n{summary}\n{time}' },
+        ];
+        const whTree = renderWithState({ 0: baseCfg, 1: whRows, 2: 'ok', 20: 'ok', 21: false });
+        const discordCard = findAll(whTree, (n) => n.props && n.props['data-pharos-webhook'] === 'd1')[0];
+        const discordSecrets = findAll(discordCard, (n) => n.props && n.props['data-pharos-field'] === 'secret');
+        m1a(discordSecrets.length === 0, '#92 Discord webhook 行隐藏 Secret 输入框');
+
+        const merged92 = internals.mergeConfig(dc, { webhooks: whRows });
+        const slackTpl = merged92.webhooks.find((w) => w.channel === 'slack')?.template || '';
+        const discordTpl = merged92.webhooks.find((w) => w.channel === 'discord')?.template || '';
+        m1a(slackTpl.includes('*{title}*') && !slackTpl.includes('###') && !slackTpl.includes('**'),
+          `#92 Slack 预设模板使用 *bold* 且不含 ### / **（实得 ${JSON.stringify(slackTpl)}）`);
+        m1a(!discordTpl.includes('###') && !discordTpl.includes('**'),
+          `#92 Discord 预设模板不含 ### / **（实得 ${JSON.stringify(discordTpl)}）`);
+
+        // #93: PharosPluginHealthSection 英文模式零中文且枚举映射可读
+        const reg93 = [];
+        const cleanup93 = viewSandbox.module.exports.mountSettingsSection(
+          {
+            get: (k) => (k === 'slots' ? {
+              inject(_slotName, cb) { cb(); return () => {}; },
+              register(opts, comp) { reg93.push({ opts, comp }); return () => {}; },
+            } : undefined),
+          },
+          {
+            configApi: {
+              config: () => ({ language: 'en' }),
+              debug: () => ({ permission: 'granted', sse: 'open', configSource: 'server', desktopNativeNotifications: true, framesReceived: 7 }),
+            },
+          },
+        );
+        const healthEntry93 = reg93.find((r) => r.opts.name === 'plugins.detail.section');
+        const healthTree = healthEntry93 ? healthEntry93.comp({ subject: { kind: 'item', id: 'dsh-pharos' } }) : null;
+        const healthTxt = collectText(healthTree);
+        cleanup93();
+        m1a(healthTree !== null && !/[\u4e00-\u9fff]/.test(healthTxt)
+          && healthTxt.includes('Pharos Runtime Health')
+          && healthTxt.includes('Refresh')
+          && healthTxt.includes('Granted')
+          && healthTxt.includes('Connected')
+          && healthTxt.includes('Host config')
+          && healthTxt.includes('Enabled'),
+          `#93 PharosPluginHealthSection 英文模式零中文且映射枚举（实得 ${healthTxt}）`);
+      }
+
+      // #82: 无系统通知时的页内兜底 toast 无障碍（ARIA live、键盘、关闭、悬停/聚焦暂停）
+      {
+        const r82 = m1Reload({ bag: { pageFocus: false } });
+        r82.context.Notification = undefined;
+        const ui82 = m1Apply(r82, { extraRows: { S82: { id: 'S82', displayTitle: 'A11y' } } });
+        const origCreate = r82.context.document.createElement;
+        r82.context.document.createElement = (tag) => {
+          const el = origCreate(tag);
+          if (!el._attrs) el._attrs = new Map();
+          if (!el.setAttribute) el.setAttribute = (k, v) => { el._attrs.set(k, String(v)); if (k === 'id') el.id = String(v); };
+          if (!el.getAttribute) el.getAttribute = (k) => (el._attrs.has(k) ? el._attrs.get(k) : null);
+          if (!el._handlers) el._handlers = new Map();
+          el.addEventListener = (type, fn) => {
+            const arr = el._handlers.get(type) ?? [];
+            arr.push(fn);
+            el._handlers.set(type, arr);
+          };
+          el.dispatchEvent = (ev) => {
+            const arr = el._handlers.get(ev.type) ?? [];
+            for (const fn of [...arr]) fn(ev);
+          };
+          if (!el.remove) el.remove = () => {
+            if (el.parentNode && Array.isArray(el.parentNode.children)) {
+              const i = el.parentNode.children.indexOf(el);
+              if (i >= 0) el.parentNode.children.splice(i, 1);
+            }
+          };
+          return el;
+        };
+        const es82 = r82.ES.instances.at(-1);
+        es82.dispatch(m1Frame('error', 'S82', 'boom'), 'pharos');
+        const box82 = r82.docBody?.find?.((c) => c && c.id === 'dsh-pharos-toast-box');
+        const t82 = box82?.children?.[0];
+        const close82 = t82?.children?.find?.((c) => c && c.className === 'dsh-pharos-toast-close');
+        m1a(box82?.getAttribute('role') === 'region', '#82 toast 容器设置 role="region"');
+        m1a(t82?.getAttribute('role') === 'alert' && t82?.getAttribute('aria-live') === 'assertive' && t82?.getAttribute('tabindex') === '0',
+          '#82 error toast 设置 role="alert" / aria-live="assertive" / tabindex="0"');
+        m1a(Boolean(close82), '#82 toast 包含显式关闭按钮');
+        // Enter 触发 openSession
+        const openedBefore = r82.bag.opened.length;
+        t82?.dispatchEvent({ type: 'keydown', key: 'Enter', preventDefault() {} });
+        m1a(r82.bag.opened.length === openedBefore + 1 && r82.bag.opened.at(-1)?.[1] === 'S82',
+          '#82 按 Enter 触发 openSession');
+        // 聚焦暂停 + 关闭按钮关闭
+        es82.dispatch(m1Frame('done', 'S82', 'ok'), 'pharos');
+        const t82b = box82?.children?.[0];
+        m1a(t82b?.getAttribute('role') === 'status' && t82b?.getAttribute('aria-live') === 'polite',
+          '#82 非紧急 toast 设置 role="status" / aria-live="polite"');
+        t82b?.dispatchEvent({ type: 'focusin' });
+        const close82b = t82b?.children?.find?.((c) => c && c.className === 'dsh-pharos-toast-close');
+        close82b?.dispatchEvent({ type: 'click', stopPropagation() {} });
+        m1a((box82?.children?.length ?? 0) === 0, '#82 点击关闭按钮立即移除 toast');
+        ui82.teardown();
+      }
+
+      // #83 & #84: remote 标题保留 + digest 标题与非导航不误触发 gate-blocked
+      {
+        const r83 = m1Reload({ bag: { pageFocus: false } });
+        const ui83 = m1Apply(r83, { extraRows: { S83: { id: 'S83', displayTitle: 'Real' } } });
+        const es83 = r83.ES.instances.at(-1);
+        es83.dispatch({ ...m1Frame('remote', 'S83', 'CI failed'), sessionTitle: 'Build failed', subtype: 'agent-tool' }, 'pharos');
+        const n1 = r83.bag.notifications.at(-1);
+        m1a(n1 && n1.title === 'Build failed', `#83 remote 帧保留 sessionTitle 作为通知标题（实得 ${n1?.title}）`);
+
+        es83.dispatch({ ...m1Frame('remote', 'S83B', 'plain'), sessionTitle: '', subtype: 'agent-tool' }, 'pharos');
+        const n2 = r83.bag.notifications.at(-1);
+        m1a(n2 && (n2.title === '远程触发' || n2.title === 'Remote notice'),
+          `#83 remote 帧空 title 回退本地化默认标题（实得 ${n2?.title}）`);
+
+        // #84: 无可跳转 sessionId 的 digest 点击不触发 gate-blocked
+        const navBefore = r83.bag.nav?.length ?? 0;
+        es83.dispatch({ ...m1Frame('remote', '', '1 notification while away'), sessionTitle: 'Away digest', subtype: 'digest' }, 'pharos');
+        const n3 = r83.bag.notifications.at(-1);
+        m1a(n3 && n3.title === 'Away digest', `#83 digest 标题不再是远程触发（实得 ${n3?.title}）`);
+        n3?.onclick?.();
+        const dbg83 = r83.context.window.__dshPharos?.debug?.();
+        const navs83 = (dbg83 && Array.isArray(dbg83.navTrace)) ? dbg83.navTrace : [];
+        m1a(!navs83.some((e) => e && e.outcome === 'gate-blocked'),
+          `#84 空 sessionId digest 点击不触发 gate-blocked（navTrace=${JSON.stringify(navs83)}）`);
+        void navBefore;
+        ui83.teardown();
+      }
     }
   }
 }
