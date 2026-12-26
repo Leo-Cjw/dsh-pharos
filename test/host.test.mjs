@@ -1058,10 +1058,17 @@ if (webhook) {
   fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error' }, session: { id: 'S2' } });
   await wait(80);
   assert(fetchStub.calls.length === 1 && fetchStub.calls[0].url.includes('/err'), 'events=[error] 收 error');
-  // skipSubagents 默认 true：子代理帧不推
+  // 默认 subagentFilterMode='done-only'：子代理 error 放行，done 屏蔽
+  fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error' }, session: { id: 'SUB-DEFAULT', header: { origin: 'subagent' } } });
+  await wait(80);
+  assert(fetchStub.calls.length === 2, '默认 done-only 子代理 error 帧推 webhook');
+  // 切到 subagentFilterMode='all'：子代理帧不推
+  await putConfig(ctx, { subagentFilterMode: 'all' });
+  fetchStub.reset();
+  fetchStub.setImpl(() => fetchStub.okJson({ ok: true }));
   fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error' }, session: { id: 'SUB', header: { origin: 'subagent' } } });
   await wait(80);
-  assert(fetchStub.calls.length === 1, 'skipSubagents=true 子代理帧不推 webhook');
+  assert(fetchStub.calls.length === 0, 'subagentFilterMode=all 子代理帧不推 webhook');
   // 关闭 skipSubagents → 推
   await putConfig(ctx, { skipSubagents: false });
   fetchStub.reset();
@@ -2547,8 +2554,9 @@ if (!stats) {
 // ---- 36. issue #49：subagentFilterMode 三档过滤与 skipSubagents 双向兼容 ----
 {
   const base = store.normalizeConfig({});
-  assert(base.subagentFilterMode === 'all' && base.skipSubagents === true,
-    '#49 默认 subagentFilterMode=all 且 skipSubagents=true');
+  assert(base.subagentFilterMode === 'done-only' && base.skipSubagents === true
+    && store.DEFAULT_CONFIG.awayDigest === true && store.DEFAULT_CONFIG.skipImManagedWebhooks === true,
+    '#49 默认 subagentFilterMode=done-only、skipSubagents=true、awayDigest=true、skipImManagedWebhooks=true');
 
   const mFalse = store.applyPutBody(base, { skipSubagents: false });
   assert(mFalse.subagentFilterMode === 'none' && mFalse.skipSubagents === false,

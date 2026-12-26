@@ -124,8 +124,8 @@ window.__dshPharos.setConfig({
   language: "auto",            // 'auto' | 'zh' | 'en'
   quietHours: { enabled: false, start: "23:00", end: "08:00" }, // 免打扰（跨午夜；静默屏幕渠道与 webhook）
   skipSubagents: true,         // 向后兼容字段（由 subagentFilterMode 映射）
-  subagentFilterMode: "all",   // v0.7.0：子代理过滤三档 all | done-only | none
-  skipImManagedWebhooks: false, // v0.7.0：跳过 DSH IM 插件托管会话的 Webhook 外发
+  subagentFilterMode: "done-only",   // v0.7.0：子代理过滤三档 all | done-only(默认) | none
+  skipImManagedWebhooks: true,  // v0.7.0：默认跳过 DSH IM 插件托管会话的 Webhook 外发
   minTurnDurationMs: 0,        // v0.6.5：短于该毫秒数的普通完成不提醒（0=关闭；不影响 error/interrupted/limit/needs-you）
   accountAlerts: true,         // v0.6.5：DeepSeek 账号过期 / 需登录告警（60 秒冷却）
   scheduleBypassQuietHours: false, // v0.6.5：定时任务回合穿透安静时段
@@ -133,7 +133,7 @@ window.__dshPharos.setConfig({
   workflowEvents: false,       // 工作流提醒（阶段/agent 事件；host 半，v0.6，默认关）
   workflowLog: false,          // 工作流日志（高频旁白，只进调试队列不弹通知；v0.6，默认关）
   hostNotify: false,           // v0.7.0：macOS (osascript) / Linux (notify-send) 主机原生通知
-  awayDigest: false,           // v0.8.0：安静时段结束时自动汇总未读抑制通知并推送摘要
+  awayDigest: true,             // v0.8.0：安静时段结束时自动汇总未读抑制通知并推送摘要
   allowPrivateWebhookUrls: false, // v0.8.0：是否允许向私网/回环地址发 Webhook（仍恒拦云元数据/link-local）
   agentNotifyTool: true,       // v0.8.0：注册 pharos_notify 工具供 Agent 主动发提醒（同会话 10s 冷却）
   watchdog: {                  // v0.7.0：看门狗告警（只提醒不终止任务）
