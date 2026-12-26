@@ -280,8 +280,7 @@ try {
   if (!(error instanceof SyntaxError)) throw error;
   console.error('FAIL: lib/client.js 解析失败（SyntaxError）—— 测试无法开始，所有断言都没跑。');
   console.error(`      位置：${String(error.message).split('\n')[0]}`);
-  console.error('      最常见原因：改了 lib/settings-view.js 却没跑 node tools/sync-settings-view.mjs；');
-  console.error('      或内联区被手工改坏。排查：node --check lib/client.js');
+  console.error('      排查：node --check lib/client.js');
   process.exit(1);
 }
 const bundle = captured.factory(() => { throw new Error('unexpected require'); });
@@ -650,8 +649,8 @@ const m1Wait = (ms) => new Promise((r) => setTimeout(r, ms));
     'pushDebugFrame 调用在 kind 闸门之前（kind 未登记时也能观察到帧）');
   // ⚠️ 缺陷回归：设置页 TEST_KINDS 的每个取值都必须登记在 ALL_TEST_KINDS，
   // 否则「测试通知」选到未登记的 kind 会落 else 分支、弹出别的文案（按钮骗人）。
-  const testKindsBlock = src.match(/var TEST_KINDS = \[([\s\S]*?)\n\s*\];/)?.[1] ?? '';
-  const testKinds = [...testKindsBlock.matchAll(/value: "(\w+)"/g)].map((m) => m[1]);
+  const testKindsBlock = src.match(/const TEST_KINDS = \[([^\]]+)\];/)?.[1] ?? '';
+  const testKinds = [...testKindsBlock.matchAll(/"([\w-]+)"/g)].map((m) => m[1]);
   const allTestBlock = src.match(/const ALL_TEST_KINDS = \{([^}]+)\}/)?.[1] ?? '';
   const allTestKinds = [...allTestBlock.matchAll(/(\w+):\s*1/g)].map((m) => m[1]);
   m1a(testKinds.length > 0 && allTestKinds.length > 0,
@@ -660,8 +659,8 @@ const m1Wait = (ms) => new Promise((r) => setTimeout(r, ms));
   m1a(unregistered.length === 0,
     `契约：设置页 TEST_KINDS ⊆ ALL_TEST_KINDS${unregistered.length ? `（缺 ${unregistered.join(',')}）` : ''}`);
   m1a(allTestKinds.includes('workflow'), 'ALL_TEST_KINDS 已登记 workflow（否则测试按钮弹「完成」）');
-  const eventsBlock = src.match(/var EVENTS = \[([\s\S]*?)\n\s*\];/)?.[1] ?? '';
-  m1a(eventsBlock.includes('value: "workflow"'), 'EVENTS（webhook 事件清单）含 workflow');}
+  const eventsBlock = src.match(/const EVENTS = \[([^\]]+)\];/)?.[1] ?? '';
+  m1a(eventsBlock.includes('"workflow"'), 'EVENTS（webhook 事件清单）含 workflow');}
 
 // group 隔离：fresh reload + apply（每个 group 独立 bundle/状态）
 function m1Reload(opts = {}) {
@@ -745,8 +744,7 @@ if (!m1Ready) {
   const srcRaw = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
   const hasImpl = /__dshPharos/.test(srcRaw);
   console.error('FAIL: M1 浏览器扩展组未能加载 —— client.js 已包含实现却不注册 __dshPharos。');
-  console.error('      最常见原因：lib/settings-view.js 改后未跑 node tools/sync-settings-view.mjs，');
-  console.error('      或内联区被手工改坏导致 lib/client.js 语法错误（先跑 node --check lib/client.js）。');
+  console.error('      排查：node --check lib/client.js');
   console.error(`      源码是否含实现：${hasImpl ? '含（→ 是加载失败）' : '不含（→ 尚未实现，可豁免）'}`);
   if (hasImpl) {
     m1Failed++;
@@ -883,11 +881,11 @@ if (!m1Ready) {
   // 配合 M1-L/M1-G 的行为断言（test() 走 bypass 产页内反馈）构成两道防线。
   {
     // ① 按钮由 TEST_KINDS 渲染，每项都带 data-pharos-test + onClick
-    const btnBlock = src.match(/TEST_KINDS\.map\(function \(k\) \{([\s\S]*?)\}\)/)?.[1] ?? '';
+    const btnBlock = src.match(/TEST_KINDS\.map\(\(k\) => ([\s\S]*?)\)\)\)/)?.[1] ?? '';
     m1a(btnBlock.length > 0, '设置页测试按钮由 TEST_KINDS.map 渲染（找到渲染块）');
-    m1a(btnBlock.includes('onClick: function () { onTest(k.value); }'),
-      '每个测试按钮的 onClick 绑定到 onTest(k.value)（防 onClick 丢失）');
-    m1a(btnBlock.includes('"data-pharos-test": k.value'),
+    m1a(btnBlock.includes('onClick: () => onTest(k)'),
+      '每个测试按钮的 onClick 绑定到 onTest(k)（防 onClick 丢失）');
+    m1a(btnBlock.includes('"data-pharos-test": k'),
       '每个测试按钮带 data-pharos-test（供 e2e / 手工定位）');
     // ② onTest 成功与失败两条分支都要写 debug —— 否则「点了没反应」无从排查
     const onTestBlock = src.slice(src.indexOf('function onTest(kind)'), src.indexOf('function onDebugRefresh'));
@@ -1379,7 +1377,7 @@ if (!m1Ready) {
     // 不能只 includes 那个字符串（去掉条件后字符串仍留在文件里，会假通过）。
     const tplBlock = codeOnly.slice(codeOnly.indexOf('className: "pharos-template-block"'));
     const editGuard = tplBlock.slice(0, tplBlock.indexOf('"data-pharos-field": "template"'));
-    m1a(/preset === "custom"\s*\?\s*h\("div"/.test(editGuard),
+    m1a(/preset === "custom"\s*\?\s*(?:h\("div"|field\()/.test(editGuard),
       '模板编辑区受 preset === "custom" 条件守卫（简洁/详细不显示 textarea）');
     m1a(/preset === "custom"\s*\?\s*h\("p"/.test(tplBlock),
       '变量清单同样只在自定义档显示');
@@ -1402,7 +1400,7 @@ if (!m1Ready) {
       };
       // 从源码里抽出 h() 的真实实现来跑，避免「测的是重写版、不是线上那版」。
       // 用花括号配平截取函数体（按行/缩进截会切错：函数内有 if/嵌套块）。
-      const hStart = src.indexOf('function h(tag, props) {');
+      const hStart = src.indexOf('function h(tag, props, ...children) {');
       let depth = 0, hEnd = -1;
       for (let i = src.indexOf('{', hStart); i < src.length; i++) {
         if (src[i] === '{') depth++;
@@ -1434,32 +1432,15 @@ if (!m1Ready) {
     // 某个预设 → 判回该预设 → 界面弹回。修法是 customRows 记录 UI 意图（不落盘）。
     // 这里实跑状态机：复刻 markPreset + preset 判定，走完整「简洁→自定义→详细→自定义」序列。
     {
-      // ⚠️ 常量与判定函数必须**从 client.js 提取真实实现**，测试内自抄副本会与实现漂移
-      //    （此前副本的 templateOfPreset 缺 custom 分支、切档逻辑也已过期，却一直"通过"）。
-      // 按花括号配平截函数体后执行（不能按行/缩进截）
-      const braceEnd = (fromIdx) => {
-        let depth = 0;
-        for (let i = src.indexOf('{', fromIdx); i >= 0 && i < src.length; i++) {
-          if (src[i] === '{') depth++;
-          else if (src[i] === '}') { depth--; if (depth === 0) return i + 1; }
-        }
-        return -1;
-      };
-      // ⚠️ 判定逻辑现在依赖「归一化 + 历史表」多个声明，逐个注入太脆（漏一个就 ReferenceError，
-      //    整个 smoke 直接崩而不是断言失败）。改为**整块提取**：从第一个预设常量到
-      //    templateOfPreset 结束，一次性求值，只注入它唯一的外部依赖 asArray。
-      const blockStart = src.indexOf('var TEMPLATE_PRESET_CONCISE =');
-      const blockEnd = braceEnd(src.indexOf('function templateOfPreset(p, channel) {'));
-      m1a(blockStart > 0 && blockEnd > blockStart, '能定位「预设常量 + 归一化 + 判定」整块代码');
-      const asArray = (v) => (Array.isArray(v) ? v : (v == null ? [] : [v]));
-      const P = new Function('asArray', `${src.slice(blockStart, blockEnd)};
-        return { presetKindOf, migrateTemplate, templatePresetOf, templateOfPreset, hasLegacyTemplate };`)(asArray);
+      const P = m1Reload().bundle._internals;
+      m1a(P && typeof P.presetKindOf === 'function' && typeof P.migrateTemplate === 'function' && typeof P.hasLegacyTemplate === 'function',
+        'bundle._internals 暴露预设与迁移工具');
       const { templatePresetOf, templateOfPreset } = P;
       const TPL_C = templateOfPreset('concise');
       const TPL_D = templateOfPreset('detail');
       const TPL_S = templateOfPreset('custom');
       m1a(TPL_C && TPL_D && TPL_S && typeof templatePresetOf === 'function',
-        '能从 client.js 整块提取并执行真实预设实现（三个常量 + 判定函数）');
+        '能通过 bundle._internals 获取真实预设实现（三个常量 + 判定函数）');
 
       // 旧预设原文不能被误判成「自定义」（否则老配置的 radio 显示错档、也不再自动升级）
       for (const [old, kind] of [
@@ -1539,7 +1520,7 @@ if (!m1Ready) {
 
       m1a(codeOnly.includes('customRows[row._key] === "custom" ? "custom" : templatePresetOf(row.template)'),
         '设置视图用 customRows 标记优先判 custom');
-      m1a(/function markPreset\(id\)/.test(codeOnly) && /delete n\[row\._key\]/.test(codeOnly),
+      m1a(/(?:function markPreset\(id\)|const markPreset = \(id\) =>)/.test(codeOnly) && /delete n\[row\._key\]/.test(codeOnly),
         '切回简洁/详细时清掉 custom 标记（否则粘在 custom）');
 
       // v0.6.2：切到自定义时换成**专属起手式**，否则内容与刚离开的预设逐字相同 →
@@ -1547,7 +1528,7 @@ if (!m1Ready) {
       // 用户已写的自定义内容必须原样保留（反复切档不丢稿）。
       m1a(codeOnly.includes('var TEMPLATE_PRESET_CUSTOM_SEED ='),
         '有自定义档专属起手式常量（与两个预设都不同）');
-      m1a(/var isPresetText = cur === "" \|\| presetKindOf\(cur\) !== "custom";/.test(codeOnly),
+      m1a(/(?:var|const) isPresetText = cur === "" \|\| presetKindOf\(cur\) !== "custom";/.test(codeOnly),
         '用归一化归类判断「当前内容是否预设原文」（比逐个比对常量更耐改）');
       m1a(/isPresetText \? seedTpl : row\.template/.test(codeOnly),
         '自定义内容来源：非预设原文时保留用户已写内容（不套用起手式）');
@@ -1572,7 +1553,7 @@ if (!m1Ready) {
           || branch.includes('customDraft[row._key]'),
           '不再是无条件套用起手式（草稿优先）');
       }
-      m1a(/setCustomDraft\(function \(m\)/.test(codeOnly), '编辑模板时记录草稿');
+      m1a(/setCustomDraft\((?:function \(m\)|\(m\) =>)/.test(codeOnly), '编辑模板时记录草稿');
       m1a(codeOnly.includes('templateOfPreset(p.id, ch)') && /function templateOfPreset\(p, channel\)[\s\S]{0,600}?TEMPLATE_PRESET_CUSTOM_SEED/.test(codeOnly),
         'templateOfPreset 认识 custom 分支');
       // 「简洁」恢复按钮已按用户要求移除
@@ -1619,7 +1600,7 @@ if (!m1Ready) {
         m1a(body.includes('scheduleSave()'), `${name} 函数体内已接 scheduleSave()`);
       }
     }
-    m1a(/onClick: function \(\) \{[\s\S]{0,300}?scheduleSave\(\);/.test(codeOnly), '「全部启用」已接 scheduleSave');
+    m1a(/onClick: (?:function \(\) \{|\(\) => \{)[\s\S]{0,300}?scheduleSave\(\);/.test(codeOnly), '「全部启用」已接 scheduleSave');
     m1a(/setTokenMode\(e\.target\.value\)[\s\S]{0,120}?scheduleSave\(\);/.test(codeOnly), 'token 模式切换已接 scheduleSave');
     m1a(/setTokenDraft\(e\.target\.value\); scheduleSave\(\);/.test(codeOnly), 'token 输入已接 scheduleSave');
 
@@ -1658,7 +1639,7 @@ if (!m1Ready) {
     }
 
     // token 隐患：mode=set 但未输入时不得清空已存 token
-    m1a(/function tokenValueOf\(cfgV, mode, draft\)/.test(codeOnly), '有 tokenValueOf 纯函数');
+    m1a(/(?:function tokenValueOf|const tokenValueOf = )\(?cfgV, mode, draft\)?/.test(codeOnly), '有 tokenValueOf 纯函数');
     m1a(/if \(mode === "set"\) return draft !== "" \? draft : \(cfgV\.apiToken \|\| ""\);/.test(codeOnly),
       'mode=set 但输入为空时保持原 token（不再静默清空）');
   }
@@ -2181,16 +2162,14 @@ if (!m1Ready) {
     }});
     const app=m1Apply(r);await m1Wait(20);
     const api=r.context.window.__dshPharos;
-    const viewSource=fs.readFileSync(new URL('../lib/settings-view.js',import.meta.url),'utf8');
-    // Expose the actual persistence function only in the test VM, without a production test API.
-    vm.runInContext(viewSource.replace('// [settings-view:tail]', 'globalScope.__saveSettingsForTest = writeLocalConfig;\n// [settings-view:tail]'),r.context);
+    const writeLocalConfig = r.bundle._internals.writeLocalConfig;
     m1a(api.config().autoFocus===false,'saved-settings regression starts with runtime autoFocus off');
-    m1a(r.context.window.__saveSettingsForTest({...api.config(),autoFocus:true})===true,'settings persistence succeeds in the same window');
+    m1a(writeLocalConfig({...api.config(),autoFocus:true})===true,'settings persistence succeeds in the same window');
     m1a(api.config().autoFocus===true,'saved settings immediately update the running client without restart');
     r.ES.instances.at(-1).dispatch(m1Frame('remote','B','after saving settings'),'pharos');await m1Wait(20);
     const payload=JSON.parse(posts.find(p=>p.url.endsWith('native-notifications')).opts.body);
     m1a(payload.autoFocus===true,'next native notification carries the newly enabled autoFocus preference');
-    r.context.window.__saveSettingsForTest({...api.config(),autoFocus:false});
+    writeLocalConfig({...api.config(),autoFocus:false});
     m1a(api.config().autoFocus===false,'turning focus off also reaches the running client');
     app.teardown();
   }
@@ -2425,22 +2404,9 @@ if (!m1Ready) {
 
   // ---- Issue #43: --public-url 反向代理路径前缀支持 ----
   {
-    const viewSource = fs.readFileSync(new URL('../lib/settings-view.js', import.meta.url), 'utf8');
     const evalSettingsApiUrl = (baseURI) => {
-      const ctx = vm.createContext({
-        window: {},
-        document: { baseURI },
-        URL,
-        Object, Array, String, Number, Boolean, RegExp, Error, Math, Date, JSON, Promise,
-        setTimeout, clearTimeout,
-      });
-      ctx.window.document = ctx.document;
-      ctx.window.URL = URL;
-      vm.runInContext(
-        viewSource.replace('// [settings-view:tail]', 'globalScope.__pharosApiUrl = pharosApiUrl;\n// [settings-view:tail]'),
-        ctx,
-      );
-      return ctx.window.__pharosApiUrl;
+      const rApi = m1Reload({ baseURI });
+      return rApi.bundle._internals.pharosApiUrl;
     };
 
     // ① 反向代理子路径 https://app.example/ui/ → 所有客户端与设置页 API 均带 /ui 前缀
@@ -2534,7 +2500,7 @@ if (!m1Ready) {
 
   // ---- Batch 2: Issues #44, #45, #46 (Settings View Slots, Theme, Style/DOM Cleanup) ----
   {
-    const viewSource = fs.readFileSync(new URL('../lib/settings-view.js', import.meta.url), 'utf8');
+    const clientSource = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
     const createSettingsSandbox = ({ observerLog = [], initialStyleTags = [] } = {}) => {
       const headChildren = [...initialStyleTags];
       const makeDomEl = (tag) => {
@@ -2617,8 +2583,11 @@ if (!m1Ready) {
         Object, Array, String, Number, Boolean, RegExp, Error, Math, Date, JSON, Promise,
         setTimeout, clearTimeout,
       });
-      vm.runInContext(viewSource, ctx);
-      return { ctx, win, doc, headChildren, exports: ctx.module.exports };
+      let loadedMod = null;
+      win.__ModuleLoader__ = { load: (o) => { loadedMod = o; } };
+      vm.runInContext(clientSource, ctx);
+      const bundleExports = loadedMod.factory(ctx.require);
+      return { ctx, win, doc, headChildren, exports: bundleExports };
     };
 
     // Issue #44: Official settings.section.icon slot registers PharosNavIcon & skips MutationObserver
@@ -2962,7 +2931,8 @@ if (!m1Ready) {
       'Issue #49: 设置页包含 subagentFilterMode 三档下拉');
     m1a(codeOnly.includes('跳过 IM 托管会话的 Webhook 外发'),
       'Issue #50: 设置页包含 skipImManagedWebhooks 开关');
-    m1a(codeOnly.includes('value: "bark"') && codeOnly.includes('value: "ntfy"') && codeOnly.includes('value: "telegram"'),
+    const channelsBlock = codeOnly.match(/const CHANNELS = \[([^\]]+)\];/)?.[1] ?? '';
+    m1a(channelsBlock.includes('"bark"') && channelsBlock.includes('"ntfy"') && channelsBlock.includes('"telegram"'),
       'Issue #51: 设置页 CHANNELS 包含 bark / ntfy / telegram');
     m1a(codeOnly.includes('"data-pharos-field": "chatId"'),
       'Issue #51: 设置页包含 Telegram Chat ID 输入框');
@@ -3150,14 +3120,18 @@ if (!m1Ready) {
       ui14b.teardown();
     }
 
+    const makeSharedStorage = () => {
+      const store = new Map();
+      return {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => { store.set(k, String(v)); },
+        removeItem: (k) => { store.delete(k); },
+      };
+    };
+
     // #17: 混合 pageFocus（默认 doneNotifyMode="hidden"）：前台标签抑制不得抢占后台标签的共享 key
     {
-      const sharedStore = new Map();
-      const sharedLocalStorage = {
-        getItem: (k) => (sharedStore.has(k) ? sharedStore.get(k) : null),
-        setItem: (k, v) => { sharedStore.set(k, String(v)); },
-        removeItem: (k) => { sharedStore.delete(k); },
-      };
+      const sharedLocalStorage = makeSharedStorage();
       const r17a = m1Reload({ bag: { pageFocus: true } });
       const r17b = m1Reload({ bag: { pageFocus: false } });
       r17a.context.window.localStorage = sharedLocalStorage;
@@ -3179,12 +3153,7 @@ if (!m1Ready) {
 
     // #17: needs-you 混合挂载（已挂 statusStore 标签不占 key，未挂标签仍可兜底）
     {
-      const sharedStore = new Map();
-      const sharedLocalStorage = {
-        getItem: (k) => (sharedStore.has(k) ? sharedStore.get(k) : null),
-        setItem: (k, v) => { sharedStore.set(k, String(v)); },
-        removeItem: (k) => { sharedStore.delete(k); },
-      };
+      const sharedLocalStorage = makeSharedStorage();
       const rA = m1Reload({ bag: { pageFocus: false } });
       const rB = m1Reload({ bag: { pageFocus: false } });
       rA.context.window.localStorage = sharedLocalStorage;
@@ -3211,12 +3180,7 @@ if (!m1Ready) {
 
     // #17: 两个都可投递的后台标签共享 localStorage，消费同一帧只弹 1 条
     {
-      const sharedStore = new Map();
-      const sharedLocalStorage = {
-        getItem: (k) => (sharedStore.has(k) ? sharedStore.get(k) : null),
-        setItem: (k, v) => { sharedStore.set(k, String(v)); },
-        removeItem: (k) => { sharedStore.delete(k); },
-      };
+      const sharedLocalStorage = makeSharedStorage();
       const r17a = m1Reload({ bag: { pageFocus: false } });
       const r17b = m1Reload({ bag: { pageFocus: false } });
       r17a.context.window.localStorage = sharedLocalStorage;
@@ -3236,19 +3200,20 @@ if (!m1Ready) {
       ui17b.teardown();
     }
 
-    // #21: 内联同步不变式守护 + DEFAULT_CONFIG key 集合完全一致
+    // #21: 单源 lib/client.js 不变式守护 + DEFAULT_CONFIG key 集合完全一致
     {
-      const { renderClientWithSettingsView } = await import('../tools/sync-settings-view.mjs');
       const storeMod = await import('../lib/host/store.js');
-      const viewPath = new URL('../lib/settings-view.js', import.meta.url);
-      const clientPath = new URL('../lib/client.js', import.meta.url);
-      const viewDisk = fs.readFileSync(viewPath, 'utf8');
-      const clientDisk = fs.readFileSync(clientPath, 'utf8');
-      m1a(renderClientWithSettingsView(viewDisk, clientDisk) === clientDisk,
-        'Issue #21: lib/client.js 内联区与 lib/settings-view.js 完全同步');
+      const hasDupView = fs.existsSync(new URL('../lib/settings-view.js', import.meta.url));
+      const hasSyncTool = fs.existsSync(new URL('../tools/sync-settings-view.mjs', import.meta.url));
+      m1a(!hasDupView && !hasSyncTool,
+        'Issue #21: 已移除重复 lib/settings-view.js 与 sync-settings-view.mjs（lib/client.js 为单源）');
 
       const r21 = m1Reload();
       const ui21 = m1Apply(r21);
+      m1a(Object.keys(r21.bundle).sort().join(',') === 'apply,inject,name'
+        && typeof r21.bundle.mountSettingsSection === 'function'
+        && typeof r21.bundle._internals === 'object',
+        'Issue #21: bundle 保持可枚举导出 name/inject/apply 并以不可枚举属性暴露 mountSettingsSection/_internals');
       const clientKeys = Object.keys(r21.context.window.__dshPharos.config()).sort().join(',');
       const storeKeys = Object.keys(storeMod.DEFAULT_CONFIG).sort().join(',');
       m1a(clientKeys === storeKeys,
@@ -3258,19 +3223,21 @@ if (!m1Ready) {
 
     // Batch 1 (#65/#66/#67): inbox, slack/discord, awayDigest, allowPrivateWebhookUrls, agentNotifyTool
     {
-      const viewSrc = fs.readFileSync(new URL('../lib/settings-view.js', import.meta.url), 'utf8');
-      m1a(viewSrc.includes('value: "slack"') && viewSrc.includes('value: "discord"'),
-        '#66 settings-view.js 包含 Slack 与 Discord webhook 渠道');
+      const viewSrc = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
+      const channelsBlock66 = viewSrc.match(/const CHANNELS = \[([^\]]+)\];/)?.[1] ?? '';
+      m1a(channelsBlock66.includes('"slack"') && channelsBlock66.includes('"discord"'),
+        '#66 client.js 设置页包含 Slack 与 Discord webhook 渠道');
       m1a(viewSrc.includes('"data-pharos-section": "inbox"'),
-        '#65 settings-view.js 包含通知收件箱卡片');
-      m1a(viewSrc.includes('awayDigest'), '#65 settings-view.js 包含 awayDigest 开关');
-      m1a(viewSrc.includes('allowPrivateWebhookUrls'), '#66 settings-view.js 包含 allowPrivateWebhookUrls 开关');
-      m1a(viewSrc.includes('agentNotifyTool'), '#67 settings-view.js 包含 agentNotifyTool 开关');
+        '#65 client.js 设置页包含通知收件箱卡片');
+      m1a(viewSrc.includes('awayDigest'), '#65 client.js 包含 awayDigest 开关');
+      m1a(viewSrc.includes('allowPrivateWebhookUrls'), '#66 client.js 包含 allowPrivateWebhookUrls 开关');
+      m1a(viewSrc.includes('agentNotifyTool'), '#67 client.js 包含 agentNotifyTool 开关');
     }
 
     // Batch 2 (#23/#30/#31): settings-view pure functions, i18n key parity, ARIA & reduced-motion
     {
-      const viewSrc = fs.readFileSync(new URL('../lib/settings-view.js', import.meta.url), 'utf8');
+      const viewSrc = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
+      let loadedViewMod = null;
       const viewSandbox = {
         module: { exports: {} },
         exports: {},
@@ -3283,7 +3250,8 @@ if (!m1Ready) {
       viewSandbox.exports = viewSandbox.module.exports;
       viewSandbox.window = viewSandbox;
       viewSandbox.globalThis = viewSandbox;
-      const reactMock = {
+      viewSandbox.window.__ModuleLoader__ = { load: (o) => { loadedViewMod = o; } };
+      const makeMockReact = () => ({
         createElement: (type, props, ...children) => ({
           type,
           props: props || {},
@@ -3292,12 +3260,36 @@ if (!m1Ready) {
         useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
         useEffect: () => {},
         useRef: (init) => ({ current: init }),
+      });
+      const collectNodeText = (root) => {
+        const out = [];
+        const walkText = (n) => {
+          if (n === null || n === undefined || typeof n === 'boolean') return;
+          if (typeof n === 'string' || typeof n === 'number') { out.push(String(n)); return; }
+          if (Array.isArray(n)) { n.forEach(walkText); return; }
+          if (typeof n === 'object') {
+            if (n.children !== undefined) walkText(n.children);
+            else if (n.props?.children !== undefined) walkText(n.props.children);
+          }
+        };
+        walkText(root);
+        return out.join(' ');
       };
+      const findNodes = (root, pred, acc = []) => {
+        if (!root || typeof root !== 'object') return acc;
+        if (Array.isArray(root)) { root.forEach((c) => findNodes(c, pred, acc)); return acc; }
+        if (pred(root)) acc.push(root);
+        if (root.children !== undefined) findNodes(root.children, pred, acc);
+        else if (root.props?.children !== undefined) findNodes(root.props.children, pred, acc);
+        return acc;
+      };
+      const reactMock = makeMockReact();
       viewSandbox.require = (name) => (name === 'react' ? reactMock : null);
       viewSandbox.React = reactMock;
-      vm.runInNewContext(viewSrc, viewSandbox, { filename: 'settings-view.js' });
+      vm.runInNewContext(viewSrc, viewSandbox, { filename: 'client.js' });
+      viewSandbox.module.exports = loadedViewMod.factory(viewSandbox.require);
       const internals = viewSandbox.module.exports._internals;
-      m1a(!!internals, '#23 settings-view.js 暴露 _internals 纯函数接口');
+      m1a(!!internals, '#23 client.js 暴露 _internals 纯函数接口');
       if (internals) {
         const dc = internals.defaultConfig();
         m1a(dc && dc.enabled === true && dc.language === 'auto' && Array.isArray(dc.webhooks),
@@ -3446,28 +3438,8 @@ if (!m1Ready) {
           return internals.PharosSettingsView();
         };
         const dc = internals.defaultConfig();
-        const collectText = (root) => {
-          const out = [];
-          const w = (n) => {
-            if (n === null || n === undefined || typeof n === 'boolean') return;
-            if (typeof n === 'string' || typeof n === 'number') { out.push(String(n)); return; }
-            if (Array.isArray(n)) { n.forEach(w); return; }
-            if (typeof n === 'object') {
-              if (n.children !== undefined) w(n.children);
-              else if (n.props && n.props.children !== undefined) w(n.props.children);
-            }
-          };
-          w(root);
-          return out.join(' ');
-        };
-        const findAll = (root, pred, acc = []) => {
-          if (!root || typeof root !== 'object') return acc;
-          if (Array.isArray(root)) { root.forEach((c) => findAll(c, pred, acc)); return acc; }
-          if (pred(root)) acc.push(root);
-          if (root.children !== undefined) findAll(root.children, pred, acc);
-          else if (root.props && root.props.children !== undefined) findAll(root.props.children, pred, acc);
-          return acc;
-        };
+        const collectText = collectNodeText;
+        const findAll = findNodes;
         const baseCfg = { ...dc, language: 'en' };
         // useState indices: 0 cfg, 1 webhooks, 2 hostState, 3 notice, 4 saving, 5 debugLines, 6 tokenMode, 7 tokenDraft, 8 webhookFailures,
         // 9 resetUndo, 10 notifPerm, 11 nativeCapable, 12 hostNotifySupported, 13 hostPlatform, 14 inboxItems, 15 inboxUnread,
@@ -3627,28 +3599,8 @@ if (!m1Ready) {
       // ---- #86, #97, #98: 设置页 h3 语义标题、收件箱 >20 展示/分页/日期/本地化 kind/跳转/单条已读 ----
       {
         const dc97 = internals.defaultConfig();
-        const findAll97 = (root, pred, acc = []) => {
-          if (!root || typeof root !== 'object') return acc;
-          if (Array.isArray(root)) { root.forEach((c) => findAll97(c, pred, acc)); return acc; }
-          if (pred(root)) acc.push(root);
-          if (root.children !== undefined) findAll97(root.children, pred, acc);
-          else if (root.props && root.props.children !== undefined) findAll97(root.props.children, pred, acc);
-          return acc;
-        };
-        const collectText97 = (root) => {
-          const out = [];
-          const w = (n) => {
-            if (n === null || n === undefined || typeof n === 'boolean') return;
-            if (typeof n === 'string' || typeof n === 'number') { out.push(String(n)); return; }
-            if (Array.isArray(n)) { n.forEach(w); return; }
-            if (typeof n === 'object') {
-              if (n.children !== undefined) w(n.children);
-              else if (n.props && n.props.children !== undefined) w(n.props.children);
-            }
-          };
-          w(root);
-          return out.join(' ');
-        };
+        const findAll97 = findNodes;
+        const collectText97 = collectNodeText;
         const manyItems = Array.from({ length: 25 }, (_, i) => ({
           id: `it-${i + 1}`,
           kind: i === 0 ? 'watchdog' : 'done',
@@ -3852,14 +3804,7 @@ if (!m1Ready) {
           renderSeqRef = 0;
           return internals.PharosSettingsView();
         };
-        const findR2 = (root, pred, acc = []) => {
-          if (!root || typeof root !== 'object') return acc;
-          if (Array.isArray(root)) { root.forEach((c) => findR2(c, pred, acc)); return acc; }
-          if (pred(root)) acc.push(root);
-          if (root.children !== undefined) findR2(root.children, pred, acc);
-          else if (root.props && root.props.children !== undefined) findR2(root.props.children, pred, acc);
-          return acc;
-        };
+        const findR2 = findNodes;
         try {
           // ① 单条标已读触发静默刷新，不将 inboxState 切为 'loading'
           const t1 = renderR2();

@@ -191,8 +191,7 @@ package.json        # dsh.bundle.patch + dsh.client 声明（browser 半，platf
 cordis.patch.yml    # 自挂载 loader 行（id/name: dsh-pharos）
 lib/index.js        # host 半入口（apply → host.js：事件桥/SSE/Webhook/配置）
 lib/host.js         # host 半组装（订阅/帧总线/出口过滤）；lib/host/* 为模块
-lib/client.js       # browser 半（全部逻辑 + 内联设置页；零 npm 运行时依赖）
-lib/settings-view.js# 设置页规范源（内联进 client.js，改后运行 tools/sync-settings-view.mjs）
+lib/client.js       # browser 半（全部逻辑 + 设置页视图，单文件零构建；零 npm 运行时依赖）
 ```
 
 重启后在控制台验证：`window.__dshPharos.test("done")`。
@@ -201,8 +200,8 @@ lib/settings-view.js# 设置页规范源（内联进 client.js，改后运行 to
 
 从 GitHub 克隆本仓库开发（`git clone git@github.com:Leo-Cjw/dsh-pharos.git && cd dsh-pharos`，零依赖、无需安装）。
 
-- 冒烟测试：`node test/smoke.mjs`（Node ≥ 18；驱动真实 `lib/client.js`；v0.3 全量断言 + M1 组共 **494 项**：SSE 帧消费 / 双源与跨标签去重 / quiet hours / 子代理过滤 / 路由与看门狗 / toast 兜底 / 服务端配置优先 / test() 扩展 / 当轮统计 / **内联同步双向不变式与 `DEFAULT_CONFIG` key 全对齐锁** / **SSE 命名事件契约锁** / **跨文件静态契约锁**（HOST_KINDS ⊆ SSE_KINDS、TEXT.zh/en key 一致、TEST_KINDS ⊆ ALL_TEST_KINDS）/ **M1-L 测试按钮覆盖 workflow** / **M1-M 子代理 done 过滤** / **图标防漂移锁** / **v0.6.3 跳转会话组**）；host 半：`node test/host.test.mjs`（**795 项**：事件映射 / 投影与工作区分支 / 看门狗 / 路由与模板单趟替换 / Webhook 全渠道与 SSRF 防护·业务错误·有界读体·脱敏 / 收件箱与摘要 / `pharos_notify` / `hostNotify` / 鉴权 / 配置打码合并 / quiet hours / 帧去重）；**Windows 原生通道**：`node test/windows-notifications.test.mjs`（原生助手 / 安装器 / 前台交接 / 路由 / 生命周期 —— 含按 64 字符上限模拟「构造成功但原生不显示」的契约回归）。三者由 `npm test` 一并执行；GitHub Actions 在 Ubuntu / macOS / Windows 三平台运行同一套测试
-- 发布流程：改 `lib/` 与 `package.json` → `node tools/sync-settings-view.mjs`（设置页视图内联进 client.js，`npm test` 前会自动执行）→ 跑测试 → 升版本 → `git push` + 打 tag → 在 DSH 插件市场 / CLI 更新安装 → 重启后控制台 `window.__dshPharos.test("attention"|"done"|"error")` 验证
+- 冒烟测试：`node test/smoke.mjs`（Node ≥ 18；驱动真实 `lib/client.js`：SSE 帧消费 / 双源与跨标签去重 / quiet hours / 子代理过滤 / 路由与看门狗 / toast 兜底 / 服务端配置优先 / test() 扩展 / 当轮统计 / **`DEFAULT_CONFIG` key 全对齐锁** / **SSE 命名事件契约锁** / **跨文件静态契约锁**（HOST_KINDS ⊆ SSE_KINDS、TEXT.zh/en key 一致、TEST_KINDS ⊆ ALL_TEST_KINDS）/ **M1-L 测试按钮覆盖 workflow** / **M1-M 子代理 done 过滤** / **图标防漂移锁** / **v0.6.3 跳转会话组**）；host 半：`node test/host.test.mjs`（事件映射 / 投影与工作区分支 / 看门狗 / 路由与模板单趟替换 / Webhook 全渠道与 SSRF 防护·业务错误·有界读体·脱敏 / 收件箱与摘要 / `pharos_notify` / `hostNotify` / 鉴权 / 配置打码合并 / quiet hours / 帧去重）；**Windows 原生通道**：`node test/windows-notifications.test.mjs`（原生助手 / 安装器 / 前台交接 / 路由 / 生命周期 —— 含按 64 字符上限模拟「构造成功但原生不显示」的契约回归）。三者由 `npm test` 一并执行；GitHub Actions 在 Ubuntu / macOS / Windows 三平台运行同一套测试
+- 发布流程：改 `lib/` 与 `package.json` → 跑 `npm test` → 升版本 → `git push` + 打 tag → 在 DSH 插件市场 / CLI 更新安装 → 重启后控制台 `window.__dshPharos.test("attention"|"done"|"error")` 验证
 - **npm 发布流程**：[publish-npm.md](https://github.com/Leo-Cjw/dsh-pharos/blob/main/docs/publish-npm.md)（注册绕开网页拦截 / 2FA / Access Token / 已知坑）
 - **复盘文档**：[postmortem-0.6.3-nav.md](https://github.com/Leo-Cjw/dsh-pharos/blob/main/docs/postmortem-0.6.3-nav.md)（「点击通知不跳转会话」六轮排查的方法论：静默失败必须自带可观测性、观测代码要与被测代码同源、mock 保真度决定测试有效性）
 - 架构文档：[functional-architecture.md](https://github.com/Leo-Cjw/dsh-pharos/blob/main/docs/functional-architecture.md)（功能架构雏形：运行时能力核查 + 四仓库对标 + M0/M1/M2 里程碑）
@@ -216,7 +215,7 @@ lib/settings-view.js# 设置页规范源（内联进 client.js，改后运行 to
 - **浏览器半**（`lib/client.js`）订阅客户端 `sessions` 服务（硬依赖，本运行时必有）与 `ctx.uiSession`（惰性 `ctx.get()`，避免 inject 硬门控导致条目停在 pending）：
   - `uiSession.sessionStatus` 每会话发布 `{ running, pendingInteraction, completionUnread }`，「需要你」与「回复完成」沿用 v0.3 语义（二次提醒/标题标记/闪烁兜底不变）。
   - v0.4 新增对 host 半事件流的消费：`EventSource('/pharos/api/stream')`（`event: pharos` 命名事件，帧 JSON）收 PharosEvent 帧，与本地 `uiSession` 信号共用同一策略层（quiet hours / 子代理分级过滤 / 路由规则 / 双源与跨标签去重 / 通知渠道路由）；系统通知不可用时页内 toast 兜底（上限 4 条、6s 消失、点击直达会话）。`debug()` 的 `framesReceived` 一栏可直接判定「通道已通」还是「连上但零帧」。
-  - 设置页视图（`lib/settings-view.js`，内联于 bundle）挂 `settings.section` —— 顶级「设置 → 消息通知」分区，`order 30`，使用官方 `icon` 字段；另在 `plugins.detail.section` 挂插件健康卡；顶级分区的壳不画标题，故视图自绘 `.pharos-title`。
+  - 设置页视图（维护于 `lib/client.js`）挂 `settings.section` —— 顶级「设置 → 消息通知」分区，`order 30`，使用官方 `icon` 字段；另在 `plugins.detail.section` 挂插件健康卡；顶级分区的壳不画标题，故视图自绘 `.pharos-title`。
   - 图标：根目录 `icon.svg`（灯塔）经 `package.json` 的 `icon` 字段供给**插件卡片 / 组合包详情页 / 组件行**；设置导航那一行因 `settings.section` 无 icon 字段，由 `installSettingsNavIcon()` 按标签文本认领并换节点。两处共用同一几何（16 网格描边，与宿主 `ui-primitives` 图标契约一致：1.3 描边 / round cap / `currentColor`），`test/smoke.mjs` 的 M1-I 段锁 `icon.svg` ↔ 内联常量一致。
 - **host 半**（`lib/index.js` + `lib/host/*`，Electron 启动的 Node host 子进程）：
   - 订阅 `session/event`（`turn/end` 的 `reason.kind` 主信号 → done/error/interrupted/limit，`agent/error` / `agent/turn-stopping` / `agent/request-error` / `jobs` 双轨兜底），构造 PharosEvent 帧。`agent/request-error` 是 waterfall：先放行 `next()` 让官方图片 offload / 重试 / 压缩处理，仅在未被自动恢复时才通知（#54）；`approval/request`、`user-questions/request` 产出 host 侧 `needs-you` 帧（识别 DSH 0.3.0 CUA 限时审批），`deepseek-account/*` 产出账号告警，`lib/host/watchdog.js` 产出 `watchdog` 告警。
