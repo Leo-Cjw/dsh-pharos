@@ -67,6 +67,21 @@ v0.4 起：host 半在线时以服务端配置为准（`/pharos/api/config`，�
 - **通知收件箱与离开摘要**（v0.8.0）：host 内存保留最近 100 条非静默通知（**重启清空**），支持 `GET /pharos/api/inbox`、`POST /pharos/api/inbox/read`、`POST /pharos/api/inbox/digest`、`DELETE /pharos/api/inbox`。开启 `awayDigest` 后，安静时段结束会自动汇总未读抑制记录并推送摘要（若摘要被策略抑制则保留未读不误标已读）。
 - **`pharos_notify` Agent 主动通知工具**（v0.8.0，默认开启）：通过 `agentNotifyTool` 控制；启用时模型可主动调用 `pharos_notify({ message, title?, level? })` 向你发提醒，同会话 10 秒冷却（被策略抑制的调用不消耗冷却）。
 - **消息格式三档**（v0.6.2）：简洁（默认）/ 详细 / 自定义 —— 自定义档展开模板编辑区，可用 `{title}{note}{kind}{kindLabel}{summary}{duration}{tokens}{cache}{tps}{sessionId}{sessionTitle}{cwd}{branch}{workspace}{time}` 等变量自行排版。`generic` 通道默认剥离 `cwd`/`branch` 隐私字段（仅模板引用或 `includeLocation: true` 时保留）。模板里**每写一行就是消息里的一行**（渲染层会自动补钉钉要求的硬换行，无需写尾随空格）；旧版本的预设模板在打开设置页时会自动升级到当前写法。
+  - **通用 Webhook 签名（Standard Webhooks v1.0.0）**：`generic` 通道配置了非空 `secret` 时，会自动附带 `webhook-id`（`frame.id`，跨重试不变）、`webhook-timestamp`（Unix 秒，每次重试更新）与 `webhook-signature`（`v1,<base64>`）。密钥支持 `whsec_<base64>`（去前缀后 Base64 解码）或普通 UTF-8 字符串；未配置 `secret` 时保持无签名原行为。生产接收端需校验 `webhook-timestamp` 时间窗（如 ±5 分钟）并用 `webhook-id` 做幂等去重，以防重放攻击。接收端验签示例（Node.js）：
+    ```js
+    import { createHmac, timingSafeEqual } from 'node:crypto';
+    function verify(secret, headers, rawBody, maxSkewSec = 300) {
+      const ts = Number(headers['webhook-timestamp']);
+      if (!Number.isFinite(ts) || Math.abs(Date.now() / 1000 - ts) > maxSkewSec) return false;
+      const key = secret.startsWith('whsec_') ? Buffer.from(secret.slice(6), 'base64') : Buffer.from(secret, 'utf8');
+      const expected = 'v1,' + createHmac('sha256', key)
+        .update(`${headers['webhook-id']}.${headers['webhook-timestamp']}.${rawBody}`, 'utf8')
+        .digest('base64');
+      const a = Buffer.from(String(headers['webhook-signature'] || ''));
+      const b = Buffer.from(expected);
+      return a.length === b.length && timingSafeEqual(a, b);
+    }
+    ```
 - **事件总开关与工作区 / 关键词路由规则**（v0.7.0）：可全局开关每类事件，或按 `cwdPattern` / `keyword` / `events` 路由到 `allow` / `desktop-only` / `webhooks-only` / `mute`（可限定目标 Webhook），同时覆盖 Host 与浏览器本地提醒。
 - **看门狗告警**（v0.7.0，默认关）：可配置 `stallMs`、`toolLoopThreshold`、`compactionLoopThreshold`、`compactionWindowMs`、`cooldownMs`，只提醒不终止任务。
 - **免打扰时段**（跨午夜）、**子代理分级过滤**（`all` / `done-only` / `none`）、**跳过 IM 托管会话 Webhook**（`skipImManagedWebhooks`）、**apiToken** 管理（`***` 掩码=保留、`""`=清除）
@@ -235,7 +250,7 @@ lib/settings-view.js# 设置页规范源（内联进 client.js，改后运行 to
 - 出错/被中断/达到上限依赖 reason.kind 在 `turn/end` 上的出现（0.2.0-rc.2 已见 interrupted/forked；更全的 kind 集合随运行时演进，未知 kind 静默降级由 `agent/error` 等兜底）。
 - 当轮统计（缓存命中率/TPS）依赖 host 半的官方投影 `ctx.sessionProjections`（`tokenUsage`/`sessionStats`）；投影不可用或插件中途启用（无 turn/start 基线）时静默降级为「仅耗时+tokens」，不报错。
 - 点击通知通过 `uiWorkspace.openSession` 切换已有会话；归档、已删除或尚未就绪的会话不保证跳转。Windows 窗口恢复依赖 DSH 注册的 `dsh://open` 协议及同机 host；关闭自动聚焦后只切后台会话，不恢复窗口。
-- `hostNotify`（v0.7.0）已支持 macOS `osascript` 与 Linux `notify-send`（均通过 `node:child_process` 无 shell 调用，Linux 会检测桌面会话环境变量与 `PATH` 可执行性；若同时开启「系统通知 (toast)」可能出现双重弹窗）。Windows 窗口恢复仅启动系统 `explorer.exe` 打开固定 `dsh://open`，不执行 shell、不接受请求提供的命令或 URL。历史投稿清单的「无 child_process」描述已不适用于 v0.6.4+。跨设备通知仍请用 Webhook。
+- `hostNotify`（v0.7.0）已支持 macOS `osascript` 与 Linux `notify-send`（均通过 `node:child_process` 无 shell 调用，Linux 会检测桌面会话环境变量与 `PATH` 可执行性；同时开启「系统通知 (toast)」时，浏览器通过 `POST /pharos/api/presence` 上报可见态心跳——可见标签在场时 `hostNotify` 自动让位，隐藏/关闭或心跳过期后由 `hostNotify` 自动补位）。Windows 窗口恢复仅启动系统 `explorer.exe` 打开固定 `dsh://open`，不执行 shell、不接受请求提供的命令或 URL。历史投稿清单的「无 child_process」描述已不适用于 v0.6.4+。跨设备通知仍请用 Webhook。
 - **工作流提醒（v0.6）默认关闭**，需在设置页开启 `workflowEvents`；开启需**重启 DSH** 生效（订阅在启动时建立），关闭则即时生效。`workflowLog`（高频旁白）可**独立**开启，只进调试队列不弹通知。
   → 完整效果、触发条件与排查步骤见 **[docs/sop-workflow-events.md](https://github.com/Leo-Cjw/dsh-pharos/blob/main/docs/sop-workflow-events.md)**（SOP）。 要实机验证？现成的工作流 prompt 见 **[docs/sop-verify-workflow-prompt.md](https://github.com/Leo-Cjw/dsh-pharos/blob/main/docs/sop-verify-workflow-prompt.md)**。
   ⚠️ **普通对话不会产生工作流事件** —— 仅当模型执行多 agent 工作流任务、脚本调用 `phase()`/`agent()` 时才有提醒。
