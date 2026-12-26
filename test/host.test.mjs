@@ -4880,6 +4880,126 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
   }
 }
 
+// ---- Round 4 P1: #122 「撤销重置」服务端快照恢复密钥 / #123 dispose 保护队列 / #128 旧配置迁移 ----
+{
+  // #122: recordResetUndo + POST /pharos/api/config/undo-reset 恢复明文 apiToken 与 webhook secret，且不落盘标志位
+  const { ctx, disposer } = setup({
+    dedupeMs: 0,
+    watchdogIntervalMs: 0,
+    config: {
+      enabled: true,
+      apiToken: 'tok-orig-122',
+      webhooks: [{ id: 'w-122', name: 'orig', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: 'sec-orig-122', events: [], enabled: true }],
+    },
+  });
+  try {
+    const cfgFile = path.join(profileDir, 'pharos.json');
+    const resetRes = await putConfig(ctx, { enabled: true, apiToken: '', webhooks: [], recordResetUndo: true });
+    assert(resetRes.res.state.status === 200, '#122 带 recordResetUndo 的重置 PUT 返回 200');
+    const afterResetDisk = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+    assert(afterResetDisk.apiToken === '' && afterResetDisk.webhooks.length === 0 && !('recordResetUndo' in afterResetDisk),
+      '#122 重置后磁盘清空密钥且不持久化 recordResetUndo');
+
+    // 跨源 POST 拒绝，同源 POST 恢复完整配置（含真实密钥）
+    const crossOriginUndo = await callApi(ctx, '/pharos/api/config/undo-reset', {
+      method: 'POST', headers: { origin: 'https://evil.test' },
+    }).done;
+    assert(crossOriginUndo.state.status === 403, '#122 undo-reset 拒绝跨源请求');
+
+    const undoRes = await callApi(ctx, '/pharos/api/config/undo-reset', { method: 'POST' }).done;
+    assert(undoRes.state.status === 200, '#122 undo-reset 返回 200');
+    const maskedUndo = JSON.parse(undoRes.body);
+    assert(maskedUndo.apiToken === '***' && maskedUndo.webhooks[0]?.id === 'w-122' && maskedUndo.webhooks[0]?.secret === '***',
+      '#122 undo-reset 响应对密钥正确打码');
+    const restoredDisk = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+    assert(restoredDisk.apiToken === 'tok-orig-122' && restoredDisk.webhooks[0]?.secret === 'sec-orig-122',
+      '#122 undo-reset 实际恢复磁盘上的明文 apiToken 与 webhook secret');
+
+    const undoAgain = await callApi(ctx, '/pharos/api/config/undo-reset', { method: 'POST' }).done;
+    assert(undoAgain.state.status === 409, '#122 二次 undo-reset 返回 409（快照已消费）');
+
+    // 常规 PUT 传未知 webhook id 的 "***" 仍按 PR#34 R2 丢弃掩码（不回归）
+    await putConfig(ctx, { webhooks: [{ id: 'w-unknown-122', channel: 'generic', url: 'https://x.invalid/u', secret: '***', enabled: true }] });
+    const unknownDisk = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+    assert(unknownDisk.webhooks[0]?.secret === undefined, '#122 常规 PUT 未知 id 传入 "***" 仍丢弃掩码');
+  } finally {
+    disposer();
+  }
+}
+{
+  // #123: store.dispose() 后排队/在途写入拒绝并抛 STORE_DISPOSED，不覆盖原文件；路由映射 503
+  const tmp123 = fs.mkdtempSync(path.join(os.tmpdir(), 'pharos-123-'));
+  try {
+    const pName = 'p123';
+    const pDir = path.join(tmp123, 'profiles', pName);
+    fs.mkdirSync(pDir, { recursive: true });
+    const pFile = path.join(pDir, 'pharos.json');
+    fs.writeFileSync(pFile, JSON.stringify({ enabled: true, apiToken: 'keep-me-123', sound: true, toast: true }), 'utf8');
+    const st123 = store.createStore({ get: (k) => (k === 'profileContext' ? { name: pName } : undefined) }, { DSH_HOME: tmp123 });
+    const w1 = st123.update({ sound: false });
+    const w2 = st123.update({ toast: false });
+    st123.dispose();
+    let e1 = null;
+    let e2 = null;
+    try { await w1; } catch (err) { e1 = err; }
+    try { await w2; } catch (err) { e2 = err; }
+    assert(e1?.code === 'STORE_DISPOSED' && e2?.code === 'STORE_DISPOSED',
+      `#123 dispose 后排队写入抛 STORE_DISPOSED（got=${e1?.code},${e2?.code}）`);
+    let e3 = null;
+    try { await st123.setConfig({ enabled: false }); } catch (err) { e3 = err; }
+    let e4 = null;
+    try { await st123.undoReset(); } catch (err) { e4 = err; }
+    assert(e3?.code === 'STORE_DISPOSED' && e4?.code === 'STORE_DISPOSED',
+      '#123 dispose 后 setConfig 与 undoReset 同样抛 STORE_DISPOSED');
+    const disk123 = JSON.parse(fs.readFileSync(pFile, 'utf8'));
+    assert(disk123.apiToken === 'keep-me-123', '#123 dispose 后未覆盖原磁盘配置');
+
+    // 路由层 STORE_DISPOSED -> 503
+    const { registerRoutes } = await import('../lib/host/routes.js');
+    let handler123 = null;
+    const close123 = registerRoutes({
+      webServer: { register: (r) => { handler123 = r.handler; } },
+      store: {
+        getConfig: () => ({ enabled: true }),
+        update: async () => { const err = new Error('config store is disposed'); err.code = 'STORE_DISPOSED'; throw err; },
+      },
+      bus: { subscribe: () => () => {}, emit: () => true },
+    });
+    const req123 = makeReq({ method: 'PUT', url: '/pharos/api/config', headers: { 'content-type': 'application/json' }, body: { sound: false } });
+    const res123 = makeRes();
+    handler123(req123, res123);
+    const deadline123 = RealDate.now() + 500;
+    while (!res123.state.ended && RealDate.now() < deadline123) await wait(5);
+    assert(res123.state.status === 503, `#123 PUT /config 遇 STORE_DISPOSED 返回 503（got=${res123.state.status}）`);
+    close123();
+  } finally {
+    fs.rmSync(tmp123, { recursive: true, force: true });
+  }
+}
+{
+  // #128: 旧配置 skipSubagents: false 与 doneHiddenOnly: false 启动加载迁移 + PUT 对称更新
+  const tmp128 = fs.mkdtempSync(path.join(os.tmpdir(), 'pharos-128-'));
+  try {
+    const file128 = path.join(tmp128, 'pharos.json');
+    fs.writeFileSync(file128, JSON.stringify({ skipSubagents: false, doneHiddenOnly: false }), 'utf8');
+    const loaded128 = store.loadFromDiskSyncDetailed(file128, { backup: false });
+    assert(loaded128.config.subagentFilterMode === 'none'
+      && loaded128.config.skipSubagents === false
+      && loaded128.config.doneNotifyMode === 'always'
+      && loaded128.config.doneHiddenOnly === false,
+    `#128 启动加载保留旧版 skipSubagents=false 与 doneHiddenOnly=false（got=${JSON.stringify({ sub: loaded128.config.subagentFilterMode, done: loaded128.config.doneNotifyMode })}）`);
+
+    const putNext128 = store.applyPutBody(
+      { ...store.DEFAULT_CONFIG, doneNotifyMode: 'hidden', doneHiddenOnly: true },
+      { doneHiddenOnly: false },
+    );
+    assert(putNext128.doneNotifyMode === 'always' && putNext128.doneHiddenOnly === false,
+      '#128 applyPutBody 仅传 doneHiddenOnly=false 时同步更新 doneNotifyMode=always');
+  } finally {
+    fs.rmSync(tmp128, { recursive: true, force: true });
+  }
+}
+
 console.log(failed === 0
   ? `\nhost.test: 全部断言通过（${passed} 项）`
   : `\nhost.test: ${failed} 项失败 / ${passed} 项通过`);

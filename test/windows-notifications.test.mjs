@@ -192,4 +192,17 @@ if(process.platform==='win32'){
 }else{
  console.log('windows-notifications: skipped win32-only native C#/PowerShell checks on '+process.platform);
 }
+// #124: Strip XML 1.0 illegal control chars in both broker and PS1 script (preserving \t, \n, \r).
+{
+ const t=transport(),b=createWindowsNotificationBroker({platform:'win32',launch:t.launch});
+ await b.show({...fixture,title:'err\u001b[31m\u0000\u0007 title\t1',body:'line1\u001b[0m\u0008\r\nline2\u000b\u000c!'});
+ const sent=t.commands.find(c=>c.op==='show');
+ assert.equal(sent.title,'err[31m title\t1');
+ assert.equal(sent.body,'line1[0m\r\nline2!');
+ assert.equal(validNativeNotification({...fixture,sessionId:''}),false);
+ const ps1=readFileSync(new URL('../lib/host/windows-notifications.ps1',import.meta.url),'utf8');
+ assert.match(ps1,/\[regex\]::Replace\(\$command\.title,'\[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\]',''\)/);
+ assert.match(ps1,/\[regex\]::Replace\(\$command\.body,'\[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\]',''\)/);
+ b.dispose();
+}
 console.log('windows-notifications: broker activation after timeout, capacity, failure, lifecycle, routes and native helper checks passed');
