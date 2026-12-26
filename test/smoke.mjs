@@ -4271,6 +4271,208 @@ if (!m1Ready) {
           `#111 language=en 下 statsSummaryOf 输出 cache 14% 而非中文（got=${enDoneText}）`);
         ui111.teardown();
       }
+
+      // ---- PR#121 评审修复回归：#105 / #106 / #107 / #109 ----
+      {
+        // 1. #105: writeLocalConfig 打码明文 apiToken 与 webhook secret（localStorage 与运行时均不留明文）
+        const r121Mask = m1Reload();
+        const int121 = r121Mask.bundle._internals;
+        const dc121 = int121.defaultConfig();
+        const ui121Mask = m1Apply(r121Mask, { extraRows: {} });
+        const okMask = int121.writeLocalConfig({
+          ...dc121,
+          apiToken: 'tok-plain-121',
+          webhooks: [{ id: 'w-121', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: 'sec-plain-121', _secretDirty: true, template: '' }],
+        });
+        const stored121 = JSON.parse(r121Mask.context.window.localStorage.getItem('dshPharos.config') || '{}');
+        const runtime121 = r121Mask.context.window.__dshPharos.config();
+        m1a(okMask === true
+          && stored121.apiToken === '***' && stored121.webhooks[0]?.secret === '***'
+          && runtime121.apiToken === '***' && runtime121.webhooks[0]?.secret === '***',
+        `PR#121-#105 writeLocalConfig 对明文 apiToken 与 secret 打码（stored=${JSON.stringify({ t: stored121.apiToken, s: stored121.webhooks[0]?.secret })}）`);
+        ui121Mask.teardown();
+
+        // 2. #105: pagehide 与 unmount 并发触发只 flush 一次，且线包保留明文、localStorage 落打码值
+        const origUseState121 = reactMock.useState;
+        const origUseEffect121 = reactMock.useEffect;
+        const origFetch121 = viewSandbox.fetch;
+        const origStorage121 = viewSandbox.localStorage;
+        const origAdd121 = viewSandbox.addEventListener;
+        const origRemove121 = viewSandbox.removeEventListener;
+        const mem121 = new Map();
+        const listeners121 = new Map();
+        const flushCalls121 = [];
+        const cleanups121 = [];
+        const state121 = {
+          0: { ...dc121, language: 'en', apiToken: '***' },
+          1: [],
+          2: 'ok',
+          6: 'set',
+          7: 'secret-tok-flush',
+        };
+        let sIdx121 = 0;
+        let mountDone121 = false;
+        viewSandbox.localStorage = {
+          getItem: (k) => (mem121.has(k) ? mem121.get(k) : null),
+          setItem: (k, v) => { mem121.set(k, String(v)); },
+        };
+        viewSandbox.addEventListener = (type, fn) => {
+          const arr = listeners121.get(type) || [];
+          arr.push(fn);
+          listeners121.set(type, arr);
+        };
+        viewSandbox.removeEventListener = (type, fn) => {
+          const arr = listeners121.get(type) || [];
+          listeners121.set(type, arr.filter((f) => f !== fn));
+        };
+        viewSandbox.fetch = (url, init) => {
+          const u = String(url);
+          if (init?.method === 'PUT' && u.includes('/pharos/api/config')) {
+            flushCalls121.push({ keepalive: init.keepalive === true, body: JSON.parse(String(init.body || '{}')) });
+          }
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({ ...dc121, webhooks: [] }) });
+        };
+        reactMock.useState = (init) => {
+          const i = sIdx121++;
+          if (!(i in state121)) state121[i] = typeof init === 'function' ? init() : init;
+          return [state121[i], (v) => { state121[i] = typeof v === 'function' ? v(state121[i]) : v; }];
+        };
+        reactMock.useEffect = (fn, deps) => {
+          if (!mountDone121 && Array.isArray(deps) && deps.length === 0) {
+            const ret = fn();
+            if (typeof ret === 'function') cleanups121.push(ret);
+          }
+        };
+        const render121 = () => { sIdx121 = 0; return internals.PharosSettingsView(); };
+        try {
+          const tree121 = render121();
+          mountDone121 = true;
+          await m1Wait(20);
+          const tokInput = findNodes(tree121, (n) => n.props && n.props.id === 'pharos-token-draft')[0];
+          tokInput.props.onChange({ target: { value: 'secret-tok-flush' } });
+          render121();
+          for (const fn of [...(listeners121.get('pagehide') || [])]) fn();
+          for (const c of cleanups121) { try { c(); } catch { /* ignore */ } }
+          const flushedLocal121 = JSON.parse(mem121.get('dshPharos.config') || '{}');
+          m1a(flushCalls121.length === 1
+            && flushCalls121[0].keepalive === true
+            && flushCalls121[0].body.apiToken === 'secret-tok-flush'
+            && flushedLocal121.apiToken === '***',
+          `PR#121-#105 pagehide+unmount 仅 flush 一次、线包保留明文且 localStorage 打码（calls=${flushCalls121.length}, local=${flushedLocal121.apiToken}）`);
+        } finally {
+          reactMock.useState = origUseState121;
+          reactMock.useEffect = origUseEffect121;
+          viewSandbox.fetch = origFetch121;
+          viewSandbox.localStorage = origStorage121;
+          viewSandbox.addEventListener = origAdd121;
+          viewSandbox.removeEventListener = origRemove121;
+        }
+
+        // 3. #106: sendPresence 上报 focused 字段并响应 window focus / blur
+        const presence121 = [];
+        const r121Pres = m1Reload({
+          bag: { pageFocus: false, notifPerm: 'default', visibilityState: 'visible' },
+          userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)',
+          fetch: async (url, init) => {
+            if (String(url).includes('/pharos/api/config')) {
+              return {
+                ok: true, status: 200,
+                json: async () => ({
+                  enabled: true, toast: true, sound: true, hostNotify: true,
+                  hostNotifySupported: true, hostPlatform: 'darwin',
+                  quietHours: { enabled: false, start: '23:00', end: '08:00' },
+                }),
+              };
+            }
+            if (String(url).includes('/pharos/api/presence')) {
+              presence121.push(JSON.parse(String(init?.body || '{}')));
+              return { ok: true, status: 200, json: async () => ({ ok: true, active: false }) };
+            }
+            return { ok: true, status: 200, json: async () => ({}) };
+          },
+        });
+        const winListeners121 = new Map();
+        const origWinAdd = r121Pres.context.window.addEventListener;
+        const origWinRem = r121Pres.context.window.removeEventListener;
+        r121Pres.context.window.addEventListener = (type, fn) => {
+          const arr = winListeners121.get(type) || [];
+          arr.push(fn);
+          winListeners121.set(type, arr);
+          if (typeof origWinAdd === 'function') origWinAdd(type, fn);
+        };
+        r121Pres.context.window.removeEventListener = (type, fn) => {
+          const arr = winListeners121.get(type) || [];
+          winListeners121.set(type, arr.filter((f) => f !== fn));
+          if (typeof origWinRem === 'function') origWinRem(type, fn);
+        };
+        const ui121Pres = m1Apply(r121Pres, { extraRows: {} });
+        await m1Wait(30);
+        r121Pres.bag.pageFocus = true;
+        for (const fn of [...(winListeners121.get('focus') || [])]) fn();
+        await m1Wait(20);
+        r121Pres.bag.pageFocus = false;
+        for (const fn of [...(winListeners121.get('blur') || [])]) fn();
+        await m1Wait(20);
+        m1a(presence121.length >= 3
+          && presence121[0].visible === true && presence121[0].focused === false
+          && presence121[1].focused === true
+          && presence121.at(-1).focused === false,
+        `PR#121-#106 presence 上报 focused 并响应 window focus/blur（calls=${JSON.stringify(presence121.map((p) => ({ v: p.visible, f: p.focused })))}）`);
+        ui121Pres.teardown();
+
+        // 4. #107: webhooksPayload 空/纯空白模板按渠道回退（不退回钉钉 ### Markdown）
+        const P121Tpl = m1Reload().bundle._internals;
+        const whFallback = P121Tpl.webhooksPayload([
+          { id: 'w-bark', channel: 'bark', url: 'https://api.day.app/k', template: '' },
+          { id: 'w-slack', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', template: '   ' },
+        ]);
+        m1a(whFallback[0].template === P121Tpl.PRESET_TEMPLATES.plainConcise
+          && whFallback[1].template === P121Tpl.PRESET_TEMPLATES.slackConcise,
+        `PR#121-#107 webhooksPayload 空模板按渠道回退纯文本/Slack 预设（got=${JSON.stringify(whFallback.map((w) => w.template))}）`);
+
+        // 5. #109: 模拟 React 18 异步批处理（setCfg updater 延后执行）与 StrictMode 双调
+        const origUseState121R = reactMock.useState;
+        const queuedCfgUpdaters = [];
+        const state121R = {
+          0: {
+            ...dc121, language: 'en',
+            routingRules: [
+              { id: 'r-deferred', name: 'Deferred', enabled: true, cwdPattern: '', keyword: '', events: [], action: 'webhooks-only', webhookIds: ['wh-d'] },
+            ],
+          },
+          1: [{ _key: 'k-d', id: 'wh-d', name: 'Target', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '', events: [], enabled: true, template: 'custom', _secretDirty: false }],
+          2: 'ok',
+        };
+        let sIdx121R = 0;
+        reactMock.useState = (init) => {
+          const i = sIdx121R++;
+          if (!(i in state121R)) state121R[i] = typeof init === 'function' ? init() : init;
+          const setter = (v) => {
+            if (i === 0 && typeof v === 'function') { queuedCfgUpdaters.push(v); return; }
+            state121R[i] = typeof v === 'function' ? v(state121R[i]) : v;
+          };
+          return [state121R[i], setter];
+        };
+        const render121R = () => { sIdx121R = 0; return internals.PharosSettingsView(); };
+        try {
+          const tree121R = render121R();
+          const whCard = findNodes(tree121R, (n) => n.props && n.props['data-pharos-webhook'] === 'k-d')[0];
+          const delBtn = findNodes(whCard, (n) => n.type === 'button' && n.children?.join?.('') === 'Delete')[0];
+          delBtn.props.onClick();
+          const noticeBeforeFlush = state121R[3];
+          m1a(queuedCfgUpdaters.length === 1 && noticeBeforeFlush?.key === 'noticeRuleDisabledOrphan' && noticeBeforeFlush?.vars?.n === 1,
+            `PR#121-#109 延迟 setCfg updater 下仍同步弹出停用提示（notice=${JSON.stringify(noticeBeforeFlush)}）`);
+          const afterRun1 = queuedCfgUpdaters[0](state121R[0]);
+          const afterRun2 = queuedCfgUpdaters[0](state121R[0]);
+          const rule1 = afterRun1.routingRules[0];
+          const rule2 = afterRun2.routingRules[0];
+          m1a(rule1.enabled === false && rule1.webhookIds.length === 0
+            && rule2.enabled === false && rule2.webhookIds.length === 0,
+          'PR#121-#109 StrictMode 双次调用 updater 幂等停用规则并清空 webhookIds');
+        } finally {
+          reactMock.useState = origUseState121R;
+        }
+      }
     }
   }
 }

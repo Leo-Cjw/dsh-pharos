@@ -4651,6 +4651,29 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
     await wait(20);
     assert(notified106.length === 3 && notified106[2].sessionId === 'H106-6',
       '#106 浏览器隐藏后 attentionHiddenOnly 放行 needs-you');
+
+    // 5. PR#121 评审修复：可见但未聚焦 (visible:true, focused:false, toastCapable:false) → done 与 needs-you 均应由 hostNotify 弹出
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: { clientId: 'tab-106', visible: true, focused: false, toastCapable: false },
+    }).done;
+    await putConfig(ctx, { doneNotifyMode: 'hidden', attentionHiddenOnly: true });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'H106-7', header: {} } });
+    approvalHandler106({ callId: 'c106-3', toolName: 'bash', agent: { id: 'H106-8', session: { id: 'H106-8', header: {} } } }, () => 'ok');
+    await wait(20);
+    assert(notified106.length === 5 && notified106[3].sessionId === 'H106-7' && notified106[4].sessionId === 'H106-8',
+      `#106 可见未聚焦且无原生弹窗能力时 done 与 needs-you 均走 hostNotify（got=${JSON.stringify(notified106.map((f) => f.sessionId))}）`);
+
+    // 6. 可见且已聚焦 (visible:true, focused:true, toastCapable:false) → done 与 needs-you 均跳过
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: { clientId: 'tab-106', visible: true, focused: true, toastCapable: false },
+    }).done;
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'H106-9', header: {} } });
+    approvalHandler106({ callId: 'c106-4', toolName: 'bash', agent: { id: 'H106-10', session: { id: 'H106-10', header: {} } } }, () => 'ok');
+    await wait(20);
+    assert(notified106.length === 5,
+      `#106 可见已聚焦时 done-focused 与 attention-focused 正常跳过（got=${JSON.stringify(notified106.map((f) => f.sessionId))}）`);
   } finally {
     disposer();
   }
@@ -4735,6 +4758,31 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
   wd.scanStalls();
   assert(alerts108.length === 1 && alerts108[0].subtype === 'stall',
     `#108 user-questions/answered 后恢复 stall 检测（alerts=${alerts108.length}）`);
+
+  // PR#121 评审修复：approval/decided 与 tool/result 均应清除 waitingForUser
+  wd.onTurnIdle('WD108');
+  const sessApp = { id: 'WD108-APP', header: { title: 'Approval' } };
+  wd.onSessionEvent(sessApp, { type: 'turn/start' });
+  wd.onSessionEvent(sessApp, { type: 'approval/asked' });
+  wd.onSessionEvent(sessApp, { type: 'session/title', data: { title: 'Renamed2' } });
+  now108 += 5000;
+  wd.scanStalls();
+  assert(alerts108.length === 1, `#108 approval/asked + session/title 期间不误报 stall（alerts=${alerts108.length}）`);
+  wd.onSessionEvent(sessApp, { type: 'approval/decided' });
+  now108 += 5000;
+  wd.scanStalls();
+  assert(alerts108.length === 2 && alerts108[1].sid === 'WD108-APP',
+    `#108 approval/decided 清除 waitingForUser 并恢复 stall 检测（alerts=${alerts108.length}）`);
+
+  wd.onTurnIdle('WD108-APP');
+  const sessUq = { id: 'WD108-UQ', header: { title: 'Question' } };
+  wd.onSessionEvent(sessUq, { type: 'turn/start' });
+  wd.onSessionEvent(sessUq, { type: 'user-questions/asked' });
+  wd.onSessionEvent(sessUq, { type: 'tool/result' });
+  now108 += 5000;
+  wd.scanStalls();
+  assert(alerts108.length === 3 && alerts108[2].sid === 'WD108-UQ',
+    `#108 tool/result 清除 waitingForUser 并恢复 stall 检测（alerts=${alerts108.length}）`);
   wd.dispose();
 }
 
