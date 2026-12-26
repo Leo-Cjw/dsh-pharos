@@ -3951,6 +3951,47 @@ if (!m1Ready) {
           `PR#102-3 Linux 隐藏页 hostNotify 让位时保留浏览器提示音（notifs=${rLin.bag.notifications.length}, audioDelta=${rLin.bag.audioCtx - beforeLinAudio}）`);
         uiLin.teardown();
       }
+
+      // ---- PR#102-4: 未授权 (default) 时上报 toastCapable=false，避免 hostNotify 误让位 ----
+      {
+        const presencePayloads = [];
+        const rPerm = m1Reload({
+          bag: { pageFocus: true, notifPerm: 'default', visibilityState: 'visible' },
+          userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)',
+          fetch: async (url, init) => {
+            if (String(url).includes('/pharos/api/config')) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  enabled: true,
+                  toast: true,
+                  sound: true,
+                  hostNotify: true,
+                  hostNotifySupported: true,
+                  hostPlatform: 'darwin',
+                  quietHours: { enabled: false, start: '23:00', end: '08:00' },
+                }),
+              };
+            }
+            if (String(url).includes('/pharos/api/presence')) {
+              presencePayloads.push(JSON.parse(String(init?.body || '{}')));
+              return { ok: true, status: 200, json: async () => ({ ok: true, active: false }) };
+            }
+            return { ok: true, status: 200, json: async () => ({}) };
+          },
+        });
+        const uiPerm = m1Apply(rPerm, { extraRows: {} });
+        await m1Wait(30);
+        m1a(presencePayloads.length >= 1 && presencePayloads[0].visible === true && presencePayloads[0].toastCapable === false,
+          `PR#102-4 default 权限可见标签页上报 toastCapable=false（calls=${JSON.stringify(presencePayloads)}）`);
+        rPerm.bag.notifPerm = 'granted';
+        rPerm.context.document.dispatchEvent({ type: 'visibilitychange' });
+        await m1Wait(20);
+        m1a(presencePayloads.length >= 2 && presencePayloads.at(-1).toastCapable === true,
+          `PR#102-4 granted 权限可见标签页上报 toastCapable=true（calls=${JSON.stringify(presencePayloads)}）`);
+        uiPerm.teardown();
+      }
     }
   }
 }
