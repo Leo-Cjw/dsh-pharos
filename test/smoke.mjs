@@ -3938,6 +3938,541 @@ if (!m1Ready) {
           `PR#102-4 granted 权限可见标签页上报 toastCapable=true（calls=${JSON.stringify(presencePayloads)}）`);
         uiPerm.teardown();
       }
+
+      // ---- #104: withCrossTabLock 回调抛错不再触发 ReferenceError: log is not defined ----
+      {
+        for (const noLocks of [false, true]) {
+          const r104 = m1Reload({ bag: { pageFocus: false }, noLocks });
+          const warnings104 = [];
+          r104.context.console = {
+            ...r104.context.console,
+            warn: (...args) => warnings104.push(args.join(' ')),
+          };
+          const ui104 = m1Apply(r104, { extraRows: {} });
+          let threwRef = false;
+          // 浅拷贝保留 eventToggles getter，使异常真正落在 onSseFrame → withCrossTabLock 的 catch 内
+          r104.context.window.__dshPharos.setConfig({
+            eventToggles: { get error() { throw new Error('boom-104'); } },
+          });
+          try {
+            r104.ES.instances.at(-1).dispatch(m1Frame('error', 'E104', 'err'), 'pharos');
+            await m1Wait(20);
+          } catch (e) {
+            if (e instanceof ReferenceError && String(e.message).includes('log')) threwRef = true;
+          }
+          m1a(!threwRef && warnings104.some((w) => w.includes('boom-104')),
+            `#104 withCrossTabLock(noLocks=${noLocks}) 异常路径调用已定义的 log() 不抛 ReferenceError（warns=${JSON.stringify(warnings104)}）`);
+          ui104.teardown();
+        }
+      }
+
+      // ---- #105: writeLocalConfig 覆盖全部 32 键 + 自动保存竞态守卫 + 卸载 keepalive flush ----
+      {
+        const r105 = m1Reload();
+        const internals105 = r105.bundle._internals;
+        const dc105 = internals105.defaultConfig();
+        const wroteOk = internals105.writeLocalConfig({ ...dc105, workflowEvents: true, workflowLog: true });
+        const saved105 = JSON.parse(r105.context.window.localStorage.getItem('dshPharos.config') || '{}');
+        const missingKeys105 = Object.keys(dc105).filter((k) => !Object.prototype.hasOwnProperty.call(saved105, k));
+        m1a(wroteOk === true && missingKeys105.length === 0 && saved105.workflowEvents === true && saved105.workflowLog === true,
+          `#105 writeLocalConfig 持久化全部 DEFAULT_CONFIG 键含 workflowEvents/workflowLog（missing=${JSON.stringify(missingKeys105)}）`);
+
+        // 实时 hook harness：竞态 PUT 响应不回滚新编辑、PUT 后不再发冗余 GET /webhooks、卸载时 keepalive flush
+        const origUseState105 = reactMock.useState;
+        const origUseEffect105 = reactMock.useEffect;
+        const origFetch105 = viewSandbox.fetch;
+        const origStorage105 = viewSandbox.localStorage;
+        const mem105 = new Map();
+        viewSandbox.localStorage = {
+          getItem: (k) => (mem105.has(k) ? mem105.get(k) : null),
+          setItem: (k, v) => { mem105.set(k, String(v)); },
+        };
+        const state105 = {
+          0: { ...dc105, language: 'en', volume: 0.5 },
+          1: [{ _key: 'whk1', id: 'wh1', name: 'A', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '', events: [], enabled: true, template: 'custom', _secretDirty: false }],
+          2: 'ok',
+          6: 'keep',
+          7: '',
+        };
+        const cleanups105 = [];
+        const fetchCalls105 = [];
+        const pendingPuts105 = [];
+        let sIdx105 = 0;
+        let mountDone105 = false;
+        reactMock.useState = (init) => {
+          const i = sIdx105++;
+          if (!(i in state105)) state105[i] = typeof init === 'function' ? init() : init;
+          return [state105[i], (v) => { state105[i] = typeof v === 'function' ? v(state105[i]) : v; }];
+        };
+        reactMock.useEffect = (fn, deps) => {
+          if (!mountDone105 && Array.isArray(deps) && deps.length === 0) {
+            const ret = fn();
+            if (typeof ret === 'function') cleanups105.push(ret);
+          }
+        };
+        viewSandbox.fetch = (url, init) => {
+          const u = String(url);
+          const method = init?.method || 'GET';
+          fetchCalls105.push({ url: u, method, keepalive: init?.keepalive === true, body: init?.body });
+          if (method === 'GET' && u.includes('/pharos/api/config')) {
+            return Promise.resolve({ ok: true, status: 200, json: async () => ({ ...dc105, language: 'en', volume: 0.5, webhooks: [] }) });
+          }
+          if (method === 'PUT' && u.includes('/pharos/api/config')) {
+            return new Promise((resolve) => {
+              pendingPuts105.push({
+                body: JSON.parse(String(init?.body || '{}')),
+                resolve: (resp) => resolve({ ok: true, status: 200, json: async () => resp }),
+              });
+            });
+          }
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+        };
+        const render105 = () => { sIdx105 = 0; return internals.PharosSettingsView(); };
+        try {
+          const tA = render105();
+          mountDone105 = true;
+          await m1Wait(20);
+          const afterMountIdx = fetchCalls105.length;
+          const tA2 = render105();
+          const volInput = findNodes(tA2, (n) => n.props && n.props.id === 'pharos-volume')[0];
+          // 第 1 次修改（触发 debounce）
+          volInput.props.onChange({ target: { value: '0.2' } });
+          render105();
+          // 等 debounce 到点发出第 1 次 PUT
+          await m1Wait(850);
+          m1a(pendingPuts105.length === 1, `#105 800ms 后发出第 1 次 PUT（got=${pendingPuts105.length}）`);
+          // 在途期间用户继续修改到 0.9
+          const tB = render105();
+          const volInput2 = findNodes(tB, (n) => n.props && n.props.id === 'pharos-volume')[0];
+          volInput2.props.onChange({ target: { value: '0.9' } });
+          render105();
+          // 第 1 次旧 PUT 返回（volume: 0.2）→ 必须被 editSeq 守卫忽略，不得回滚 0.9，且不得发多余 GET /webhooks
+          pendingPuts105[0].resolve({ ...dc105, volume: 0.2, webhooks: [] });
+          await m1Wait(20);
+          const extraWhGets = fetchCalls105.slice(afterMountIdx).filter((c) => c.method === 'GET' && c.url.includes('/pharos/api/webhooks') && !c.url.includes('/failures'));
+          m1a(state105[0].volume === 0.9 && extraWhGets.length === 0,
+            `#105 过期 PUT 响应不回滚新编辑且不发冗余 GET /webhooks（vol=${state105[0].volume}, extraGets=${extraWhGets.length}）`);
+          // 立即触发卸载（不等 800ms）→ keepalive PUT 同步发出并写 localStorage
+          const beforeUnmountCount = fetchCalls105.length;
+          for (const c of cleanups105) { try { c(); } catch { /* ignore */ } }
+          const flushCalls = fetchCalls105.slice(beforeUnmountCount).filter((c) => c.method === 'PUT' && c.keepalive === true && c.url.includes('/pharos/api/config'));
+          const flushedBody = flushCalls[0] ? JSON.parse(String(flushCalls[0].body || '{}')) : null;
+          const flushedLocal = JSON.parse(viewSandbox.localStorage.getItem('dshPharos.config') || '{}');
+          m1a(flushCalls.length === 1 && flushedBody?.volume === 0.9 && flushedLocal.volume === 0.9,
+            `#105 卸载时 dirty 状态同步写 localStorage 并发出 keepalive PUT（calls=${flushCalls.length}, vol=${flushedBody?.volume}）`);
+        } finally {
+          reactMock.useState = origUseState105;
+          reactMock.useEffect = origUseEffect105;
+          viewSandbox.fetch = origFetch105;
+          viewSandbox.localStorage = origStorage105;
+        }
+      }
+
+      // ---- #106: 可见但未授权 (default) 标签页下 hostNotify 接管，抑制重复 DOM Toast 与 macOS chime ----
+      {
+        const makeVisibleUngranted = (platform, notifPerm) => m1Reload({
+          bag: { pageFocus: true, notifPerm, visibilityState: 'visible' },
+          userAgent: platform === 'darwin'
+            ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)'
+            : 'Mozilla/5.0 (X11; Linux x86_64)',
+          fetch: async (url) => {
+            if (String(url).includes('/pharos/api/config')) {
+              return {
+                ok: true, status: 200,
+                json: async () => ({
+                  enabled: true, toast: true, sound: true, hostNotify: true,
+                  hostNotifySupported: true, hostPlatform: platform,
+                  quietHours: { enabled: false, start: '23:00', end: '08:00' },
+                }),
+              };
+            }
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+          },
+        });
+        const rMac106 = makeVisibleUngranted('darwin', 'default');
+        const uiMac106 = m1Apply(rMac106, { extraRows: {} });
+        await m1Wait(30);
+        const beforeMac106 = rMac106.bag.audioCtx;
+        rMac106.ES.instances.at(-1).dispatch(m1Frame('error', 'E106M', 'boom'), 'pharos');
+        const macToasts = (rMac106.context.document.getElementById('dsh-pharos-toast-box')?.children || []).length;
+        m1a(rMac106.bag.notifications.length === 0 && macToasts === 0 && rMac106.bag.audioCtx === beforeMac106,
+          `#106 macOS 可见未授权标签页 hostNotify 接管：无 DOM Toast 且无重复提示音（toasts=${macToasts}, audio=${rMac106.bag.audioCtx - beforeMac106}）`);
+        uiMac106.teardown();
+
+        const rLin106 = makeVisibleUngranted('linux', 'default');
+        const uiLin106 = m1Apply(rLin106, { extraRows: {} });
+        await m1Wait(30);
+        const beforeLin106 = rLin106.bag.audioCtx;
+        rLin106.ES.instances.at(-1).dispatch(m1Frame('error', 'E106L', 'boom'), 'pharos');
+        const linToasts = (rLin106.context.document.getElementById('dsh-pharos-toast-box')?.children || []).length;
+        m1a(rLin106.bag.notifications.length === 0 && linToasts === 0 && rLin106.bag.audioCtx > beforeLin106,
+          `#106 Linux 可见未授权标签页 hostNotify 接管：无 DOM Toast 但保留浏览器提示音（toasts=${linToasts}, audio=${rLin106.bag.audioCtx - beforeLin106}）`);
+        uiLin106.teardown();
+
+        const rGrant106 = makeVisibleUngranted('darwin', 'granted');
+        const uiGrant106 = m1Apply(rGrant106, { extraRows: {} });
+        await m1Wait(30);
+        rGrant106.ES.instances.at(-1).dispatch(m1Frame('error', 'E106G', 'boom'), 'pharos');
+        m1a(rGrant106.bag.notifications.length === 1,
+          '#106 可见已授权 (granted) 标签页不让位，仍由浏览器发系统通知');
+        uiGrant106.teardown();
+      }
+
+      // ---- #107: feishu / bark / ntfy / telegram 纯文本预设（无钉钉 Markdown / 不重复标题） ----
+      {
+        const P107 = m1Reload().bundle._internals;
+        for (const ch of ['feishu', 'bark', 'ntfy', 'telegram']) {
+          const tplC = P107.templateOfPreset('concise', ch);
+          const tplD = P107.templateOfPreset('detail', ch);
+          const tplS = P107.templateOfPreset('custom', ch);
+          m1a(!tplC.includes('###') && !tplC.includes('**') && P107.presetKindOf(tplC) === 'concise'
+            && P107.presetKindOf(tplD) === 'detail' && P107.presetKindOf(tplS) === 'seed',
+          `#107 ${ch} 预设无钉钉 Markdown 且 presetKindOf 识别三档`);
+          if (ch !== 'feishu') {
+            m1a(!tplC.includes('{title}'), `#107 ${ch} 预设省略 {title} 避免与元数据/前缀标题重复`);
+          }
+        }
+        m1a(P107.migrateTemplate('### {title}\n\n**{note}**\n\n{summary}\n{time}', 'bark') === P107.PRESET_TEMPLATES.plainConcise
+          && P107.migrateTemplate('my custom', 'bark') === 'my custom',
+        '#107 migrateTemplate 可升级旧默认预设为纯文本且保留用户自定义模板');
+      }
+
+      // ---- #109: 设置页删除 Webhook 同步清理/停用孤儿路由规则 + 渲染告警与一键清理 ----
+      {
+        const origUseState109 = reactMock.useState;
+        const dc109 = internals.defaultConfig();
+        const state109 = {
+          0: {
+            ...dc109, language: 'en',
+            routingRules: [
+              { id: 'r-sole', name: 'Sole', enabled: true, cwdPattern: '', keyword: '', events: [], action: 'webhooks-only', webhookIds: ['wh-del'] },
+              { id: 'r-orphan', name: 'Orphan', enabled: true, cwdPattern: '', keyword: '', events: [], action: 'allow', webhookIds: ['missing-id'] },
+            ],
+          },
+          1: [{ _key: 'k-del', id: 'wh-del', name: 'ToDelete', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '', events: [], enabled: true, template: 'custom', _secretDirty: false }],
+          2: 'ok',
+        };
+        let sIdx109 = 0;
+        reactMock.useState = (init) => {
+          const i = sIdx109++;
+          if (!(i in state109)) state109[i] = typeof init === 'function' ? init() : init;
+          return [state109[i], (v) => { state109[i] = typeof v === 'function' ? v(state109[i]) : v; }];
+        };
+        const render109 = () => { sIdx109 = 0; return internals.PharosSettingsView(); };
+        try {
+          const tree109 = render109();
+          const warnNodes = findNodes(tree109, (n) => n.props && n.props['data-pharos-orphan-webhooks'] === 'missing-id');
+          const clearBtn = findNodes(tree109, (n) => n.props && n.props['data-pharos-clear-orphans'] === 'r-orphan')[0];
+          m1a(warnNodes.length === 1 && !!clearBtn, '#109 孤儿 webhookIds 在路由规则卡片显式告警并提供清理按钮');
+          const delWhBtn = findNodes(tree109, (n) => n.props && n.type === 'button' && n.children?.join?.('') === 'Delete' && n.parent?.props?.['data-pharos-webhook'] === 'k-del')[0]
+            || findNodes(findNodes(tree109, (n) => n.props && n.props['data-pharos-webhook'] === 'k-del')[0], (n) => n.type === 'button' && n.children?.join?.('') === 'Delete')[0];
+          delWhBtn.props.onClick();
+          const soleRule = state109[0].routingRules.find((r) => r.id === 'r-sole');
+          m1a(soleRule.enabled === false && soleRule.webhookIds.length === 0 && state109[3]?.key === 'noticeRuleDisabledOrphan',
+            `#109 删除唯一目标 Webhook 后停用规则并提示（rule=${JSON.stringify(soleRule)}, notice=${JSON.stringify(state109[3])}）`);
+          clearBtn.props.onClick();
+          const orphanRule = state109[0].routingRules.find((r) => r.id === 'r-orphan');
+          m1a(orphanRule.enabled === false && orphanRule.webhookIds.length === 0,
+            '#109 点击「Remove missing」清理孤儿 ID 并停用规则');
+        } finally {
+          reactMock.useState = origUseState109;
+        }
+      }
+
+      // ---- #110: 禁用态/静默期仍登记 subagentIds + mode=all 过滤 notifyAttention ----
+      {
+        const r110 = m1Reload({ bag: { pageFocus: false, notifPerm: 'granted' } });
+        const ui110 = m1Apply(r110, { extraRows: { SUB110: { id: 'SUB110', displayTitle: 'Sub' }, SUB110B: { id: 'SUB110B', displayTitle: 'SubB' } } });
+        const api110 = r110.context.window.__dshPharos;
+        const es110 = r110.ES.instances.at(-1);
+        // 禁用态下发 agents 快照 → 仍须登记 SUB110
+        api110.setConfig({ enabled: false, subagentFilterMode: 'all', doneNotifyMode: 'always' });
+        es110.dispatch({ kind: 'agents', silent: true, subagentSessionIds: ['SUB110'], ts: Date.now() }, 'pharos');
+        // 免打扰时段下发 workflow childId → 仍须登记 SUB110B
+        const nowH = new Date().getHours();
+        const startH = String(nowH).padStart(2, '0') + ':00';
+        const endH = String((nowH + 1) % 24).padStart(2, '0') + ':00';
+        api110.setConfig({ enabled: true, quietHours: { enabled: true, start: startH, end: endH } });
+        es110.dispatch({ kind: 'workflow', childId: 'SUB110B', sessionId: 'wf-1', note: 'spawn', ts: Date.now() }, 'pharos');
+        // 恢复启用后，SUB110 的 done 与 needs-you 在 all 模式下均被过滤，SUB110B 的 done 亦被过滤
+        api110.setConfig({ enabled: true, quietHours: { enabled: false, start: '23:00', end: '08:00' }, subagentFilterMode: 'all', doneNotifyMode: 'always' });
+        ui110.tick(); // 清理 baseline
+        const before110 = r110.bag.notifications.length;
+        es110.dispatch(m1Frame('done', 'SUB110', 'done'), 'pharos');
+        es110.dispatch(m1Frame('done', 'SUB110B', 'done'), 'pharos');
+        ui110.status.set('SUB110', { running: true, pendingInteraction: { kind: 'approval', toolName: 'bash', key: 'sub-k1' }, completionUnread: false });
+        ui110.tick();
+        m1a(r110.bag.notifications.length === before110,
+          `#110 禁用/免打扰期登记的子代理在恢复后被过滤，且 all 模式拦截 needs-you（delta=${r110.bag.notifications.length - before110}）`);
+        // 切到 done-only：子代理 needs-you 应放行
+        api110.setConfig({ subagentFilterMode: 'done-only' });
+        ui110.status.set('SUB110', { running: true, pendingInteraction: { kind: 'approval', toolName: 'bash', key: 'sub-k2' }, completionUnread: false });
+        ui110.tick();
+        m1a(r110.bag.notifications.length === before110 + 1,
+          `#110 done-only 模式下子代理 needs-you 正常放行（delta=${r110.bag.notifications.length - before110}）`);
+        ui110.teardown();
+      }
+
+      // ---- #111: 看门狗双前缀去除、remote subtype 正文、severity 样式/音型、en 统计与标题标记 ----
+      {
+        const r111 = m1Reload({ bag: { pageFocus: false, notifPerm: 'granted' } });
+        const ui111 = m1Apply(r111, { extraRows: { WD111: { id: 'WD111', displayTitle: 'Deploy' } } });
+        const api111 = r111.context.window.__dshPharos;
+        const es111 = r111.ES.instances.at(-1);
+        // 中文看门狗双前缀
+        es111.dispatch({ kind: 'watchdog', sessionId: 'WD111', sessionTitle: 'Deploy', note: '看门狗告警：「Deploy」疑似卡住', ts: Date.now() }, 'pharos');
+        const wdZh = r111.bag.notifications.at(-1)?.body || '';
+        m1a((wdZh.match(/看门狗告警/g) || []).length === 1,
+          `#111 中文 watchdog 正文不再双前缀（got=${wdZh}）`);
+        // 英文看门狗双前缀 + digest/agent-tool subtype + en cache + en MARKER
+        api111.setConfig({ language: 'en' });
+        es111.dispatch({ kind: 'watchdog', sessionId: 'WD111', sessionTitle: 'Deploy', note: 'Watchdog alert: "Deploy" stalled', dedupeKey: 'wd111-en', ts: Date.now() }, 'pharos');
+        const wdEn = r111.bag.notifications.at(-1)?.body || '';
+        m1a((wdEn.match(/Watchdog alert/g) || []).length === 1,
+          `#111 英文 watchdog 正文不再双前缀（got=${wdEn}）`);
+        es111.dispatch({ kind: 'remote', subtype: 'agent-tool', sessionId: 'R111-A', sessionTitle: 'Build', note: 'Compile failed', ts: Date.now() }, 'pharos');
+        es111.dispatch({ kind: 'remote', subtype: 'digest', sessionId: 'R111-D', sessionTitle: 'Away digest', note: '2 notifications while away', ts: Date.now() }, 'pharos');
+        const rmBodies = r111.bag.notifications.slice(-2).map((n) => n.body);
+        m1a(rmBodies[0] === 'Compile failed' && rmBodies[1] === '2 notifications while away',
+          `#111 agent-tool 与 digest 不再包一层 Remote notice received（got=${JSON.stringify(rmBodies)}）`);
+
+        // severity 驱动 DOM toast urgency/background
+        r111.context.Notification = undefined;
+        const origCreate111 = r111.context.document.createElement;
+        r111.context.document.createElement = (tag) => {
+          const el = origCreate111(tag);
+          if (!el._attrs) el._attrs = new Map();
+          if (!el.setAttribute) el.setAttribute = (k, v) => { el._attrs.set(k, String(v)); if (k === 'id') el.id = String(v); };
+          if (!el.getAttribute) el.getAttribute = (k) => (el._attrs.has(k) ? el._attrs.get(k) : null);
+          return el;
+        };
+        es111.dispatch({ kind: 'remote', subtype: 'agent-tool', severity: 'error', sessionId: 'R111-E', sessionTitle: 'Err', note: 'bad', ts: Date.now() }, 'pharos');
+        es111.dispatch({ kind: 'remote', subtype: 'agent-tool', severity: 'warn', sessionId: 'R111-W', sessionTitle: 'Warn', note: 'careful', ts: Date.now() }, 'pharos');
+        const toasts111 = r111.context.document.getElementById('dsh-pharos-toast-box')?.children || [];
+        const tErr = toasts111.find((el) => el.children?.[0]?.textContent === 'Err');
+        const tWarn = toasts111.find((el) => el.children?.[0]?.textContent === 'Warn');
+        m1a(tErr?.getAttribute('role') === 'alert' && tErr?.getAttribute('aria-live') === 'assertive' && tErr?.style?.background === '#7a1f1f'
+          && tWarn?.getAttribute('role') === 'alert' && tWarn?.getAttribute('aria-live') === 'assertive' && tWarn?.style?.background === '#7a5a1f',
+        `#111 remote severity=error/warn 反映到 DOM toast role 与背景色（err=${JSON.stringify({ role: tErr?.getAttribute('role'), bg: tErr?.style?.background })}, warn=${JSON.stringify({ role: tWarn?.getAttribute('role'), bg: tWarn?.style?.background })}）`);
+
+        // en statsSummaryOf cache 文案
+        r111.context.document.title = 'DSH Base';
+        ui111.status.set('WD111', { running: true, pendingInteraction: { id: 'p-111' }, completionUnread: false });
+        ui111.tick();
+        const titleWithEnMarker = r111.context.document.title;
+        ui111.status.set('WD111', { running: false, pendingInteraction: null, completionUnread: false });
+        ui111.tick();
+        m1a(titleWithEnMarker.startsWith('🔔 Action needed · ') && r111.context.document.title === 'DSH Base',
+          `#111 language=en 标题标记使用 Action needed 且清除后还原（got=${titleWithEnMarker}）`);
+        api111.test('done', { durationMs: 5000, tokens: 100, cacheHitRate: 0.14 });
+        const enDoneToast = (r111.context.document.getElementById('dsh-pharos-toast-box')?.children || []).at(-1);
+        const enDoneText = enDoneToast?.children?.[1]?.textContent || '';
+        m1a(enDoneText.includes('cache 14%') && !enDoneText.includes('缓存命中'),
+          `#111 language=en 下 statsSummaryOf 输出 cache 14% 而非中文（got=${enDoneText}）`);
+        ui111.teardown();
+      }
+
+      // ---- PR#121 评审修复回归：#105 / #106 / #107 / #109 ----
+      {
+        // 1. #105: writeLocalConfig 打码明文 apiToken 与 webhook secret（localStorage 与运行时均不留明文）
+        const r121Mask = m1Reload();
+        const int121 = r121Mask.bundle._internals;
+        const dc121 = int121.defaultConfig();
+        const ui121Mask = m1Apply(r121Mask, { extraRows: {} });
+        const okMask = int121.writeLocalConfig({
+          ...dc121,
+          apiToken: 'tok-plain-121',
+          webhooks: [{ id: 'w-121', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: 'sec-plain-121', _secretDirty: true, template: '' }],
+        });
+        const stored121 = JSON.parse(r121Mask.context.window.localStorage.getItem('dshPharos.config') || '{}');
+        const runtime121 = r121Mask.context.window.__dshPharos.config();
+        m1a(okMask === true
+          && stored121.apiToken === '***' && stored121.webhooks[0]?.secret === '***'
+          && runtime121.apiToken === '***' && runtime121.webhooks[0]?.secret === '***',
+        `PR#121-#105 writeLocalConfig 对明文 apiToken 与 secret 打码（stored=${JSON.stringify({ t: stored121.apiToken, s: stored121.webhooks[0]?.secret })}）`);
+        ui121Mask.teardown();
+
+        // 2. #105: pagehide 与 unmount 并发触发只 flush 一次，且线包保留明文、localStorage 落打码值
+        const origUseState121 = reactMock.useState;
+        const origUseEffect121 = reactMock.useEffect;
+        const origFetch121 = viewSandbox.fetch;
+        const origStorage121 = viewSandbox.localStorage;
+        const origAdd121 = viewSandbox.addEventListener;
+        const origRemove121 = viewSandbox.removeEventListener;
+        const mem121 = new Map();
+        const listeners121 = new Map();
+        const flushCalls121 = [];
+        const cleanups121 = [];
+        const state121 = {
+          0: { ...dc121, language: 'en', apiToken: '***' },
+          1: [],
+          2: 'ok',
+          6: 'set',
+          7: 'secret-tok-flush',
+        };
+        let sIdx121 = 0;
+        let mountDone121 = false;
+        viewSandbox.localStorage = {
+          getItem: (k) => (mem121.has(k) ? mem121.get(k) : null),
+          setItem: (k, v) => { mem121.set(k, String(v)); },
+        };
+        viewSandbox.addEventListener = (type, fn) => {
+          const arr = listeners121.get(type) || [];
+          arr.push(fn);
+          listeners121.set(type, arr);
+        };
+        viewSandbox.removeEventListener = (type, fn) => {
+          const arr = listeners121.get(type) || [];
+          listeners121.set(type, arr.filter((f) => f !== fn));
+        };
+        viewSandbox.fetch = (url, init) => {
+          const u = String(url);
+          if (init?.method === 'PUT' && u.includes('/pharos/api/config')) {
+            flushCalls121.push({ keepalive: init.keepalive === true, body: JSON.parse(String(init.body || '{}')) });
+          }
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({ ...dc121, webhooks: [] }) });
+        };
+        reactMock.useState = (init) => {
+          const i = sIdx121++;
+          if (!(i in state121)) state121[i] = typeof init === 'function' ? init() : init;
+          return [state121[i], (v) => { state121[i] = typeof v === 'function' ? v(state121[i]) : v; }];
+        };
+        reactMock.useEffect = (fn, deps) => {
+          if (!mountDone121 && Array.isArray(deps) && deps.length === 0) {
+            const ret = fn();
+            if (typeof ret === 'function') cleanups121.push(ret);
+          }
+        };
+        const render121 = () => { sIdx121 = 0; return internals.PharosSettingsView(); };
+        try {
+          const tree121 = render121();
+          mountDone121 = true;
+          await m1Wait(20);
+          const tokInput = findNodes(tree121, (n) => n.props && n.props.id === 'pharos-token-draft')[0];
+          tokInput.props.onChange({ target: { value: 'secret-tok-flush' } });
+          render121();
+          for (const fn of [...(listeners121.get('pagehide') || [])]) fn();
+          for (const c of cleanups121) { try { c(); } catch { /* ignore */ } }
+          const flushedLocal121 = JSON.parse(mem121.get('dshPharos.config') || '{}');
+          m1a(flushCalls121.length === 1
+            && flushCalls121[0].keepalive === true
+            && flushCalls121[0].body.apiToken === 'secret-tok-flush'
+            && flushedLocal121.apiToken === '***',
+          `PR#121-#105 pagehide+unmount 仅 flush 一次、线包保留明文且 localStorage 打码（calls=${flushCalls121.length}, local=${flushedLocal121.apiToken}）`);
+        } finally {
+          reactMock.useState = origUseState121;
+          reactMock.useEffect = origUseEffect121;
+          viewSandbox.fetch = origFetch121;
+          viewSandbox.localStorage = origStorage121;
+          viewSandbox.addEventListener = origAdd121;
+          viewSandbox.removeEventListener = origRemove121;
+        }
+
+        // 3. #106: sendPresence 上报 focused 字段并响应 window focus / blur
+        const presence121 = [];
+        const r121Pres = m1Reload({
+          bag: { pageFocus: false, notifPerm: 'default', visibilityState: 'visible' },
+          userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)',
+          fetch: async (url, init) => {
+            if (String(url).includes('/pharos/api/config')) {
+              return {
+                ok: true, status: 200,
+                json: async () => ({
+                  enabled: true, toast: true, sound: true, hostNotify: true,
+                  hostNotifySupported: true, hostPlatform: 'darwin',
+                  quietHours: { enabled: false, start: '23:00', end: '08:00' },
+                }),
+              };
+            }
+            if (String(url).includes('/pharos/api/presence')) {
+              presence121.push(JSON.parse(String(init?.body || '{}')));
+              return { ok: true, status: 200, json: async () => ({ ok: true, active: false }) };
+            }
+            return { ok: true, status: 200, json: async () => ({}) };
+          },
+        });
+        const winListeners121 = new Map();
+        const origWinAdd = r121Pres.context.window.addEventListener;
+        const origWinRem = r121Pres.context.window.removeEventListener;
+        r121Pres.context.window.addEventListener = (type, fn) => {
+          const arr = winListeners121.get(type) || [];
+          arr.push(fn);
+          winListeners121.set(type, arr);
+          if (typeof origWinAdd === 'function') origWinAdd(type, fn);
+        };
+        r121Pres.context.window.removeEventListener = (type, fn) => {
+          const arr = winListeners121.get(type) || [];
+          winListeners121.set(type, arr.filter((f) => f !== fn));
+          if (typeof origWinRem === 'function') origWinRem(type, fn);
+        };
+        const ui121Pres = m1Apply(r121Pres, { extraRows: {} });
+        await m1Wait(30);
+        r121Pres.bag.pageFocus = true;
+        for (const fn of [...(winListeners121.get('focus') || [])]) fn();
+        await m1Wait(20);
+        r121Pres.bag.pageFocus = false;
+        for (const fn of [...(winListeners121.get('blur') || [])]) fn();
+        await m1Wait(20);
+        m1a(presence121.length >= 3
+          && presence121[0].visible === true && presence121[0].focused === false
+          && presence121[1].focused === true
+          && presence121.at(-1).focused === false,
+        `PR#121-#106 presence 上报 focused 并响应 window focus/blur（calls=${JSON.stringify(presence121.map((p) => ({ v: p.visible, f: p.focused })))}）`);
+        ui121Pres.teardown();
+
+        // 4. #107: webhooksPayload 空/纯空白模板按渠道回退（不退回钉钉 ### Markdown）
+        const P121Tpl = m1Reload().bundle._internals;
+        const whFallback = P121Tpl.webhooksPayload([
+          { id: 'w-bark', channel: 'bark', url: 'https://api.day.app/k', template: '' },
+          { id: 'w-slack', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', template: '   ' },
+        ]);
+        m1a(whFallback[0].template === P121Tpl.PRESET_TEMPLATES.plainConcise
+          && whFallback[1].template === P121Tpl.PRESET_TEMPLATES.slackConcise,
+        `PR#121-#107 webhooksPayload 空模板按渠道回退纯文本/Slack 预设（got=${JSON.stringify(whFallback.map((w) => w.template))}）`);
+
+        // 5. #109: 模拟 React 18 异步批处理（setCfg updater 延后执行）与 StrictMode 双调
+        const origUseState121R = reactMock.useState;
+        const queuedCfgUpdaters = [];
+        const state121R = {
+          0: {
+            ...dc121, language: 'en',
+            routingRules: [
+              { id: 'r-deferred', name: 'Deferred', enabled: true, cwdPattern: '', keyword: '', events: [], action: 'webhooks-only', webhookIds: ['wh-d'] },
+            ],
+          },
+          1: [{ _key: 'k-d', id: 'wh-d', name: 'Target', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '', events: [], enabled: true, template: 'custom', _secretDirty: false }],
+          2: 'ok',
+        };
+        let sIdx121R = 0;
+        reactMock.useState = (init) => {
+          const i = sIdx121R++;
+          if (!(i in state121R)) state121R[i] = typeof init === 'function' ? init() : init;
+          const setter = (v) => {
+            if (i === 0 && typeof v === 'function') { queuedCfgUpdaters.push(v); return; }
+            state121R[i] = typeof v === 'function' ? v(state121R[i]) : v;
+          };
+          return [state121R[i], setter];
+        };
+        const render121R = () => { sIdx121R = 0; return internals.PharosSettingsView(); };
+        try {
+          const tree121R = render121R();
+          const whCard = findNodes(tree121R, (n) => n.props && n.props['data-pharos-webhook'] === 'k-d')[0];
+          const delBtn = findNodes(whCard, (n) => n.type === 'button' && n.children?.join?.('') === 'Delete')[0];
+          delBtn.props.onClick();
+          const noticeBeforeFlush = state121R[3];
+          m1a(queuedCfgUpdaters.length === 1 && noticeBeforeFlush?.key === 'noticeRuleDisabledOrphan' && noticeBeforeFlush?.vars?.n === 1,
+            `PR#121-#109 延迟 setCfg updater 下仍同步弹出停用提示（notice=${JSON.stringify(noticeBeforeFlush)}）`);
+          const afterRun1 = queuedCfgUpdaters[0](state121R[0]);
+          const afterRun2 = queuedCfgUpdaters[0](state121R[0]);
+          const rule1 = afterRun1.routingRules[0];
+          const rule2 = afterRun2.routingRules[0];
+          m1a(rule1.enabled === false && rule1.webhookIds.length === 0
+            && rule2.enabled === false && rule2.webhookIds.length === 0,
+          'PR#121-#109 StrictMode 双次调用 updater 幂等停用规则并清空 webhookIds');
+        } finally {
+          reactMock.useState = origUseState121R;
+        }
+      }
     }
   }
 }

@@ -4597,6 +4597,289 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
   disposeReplay();
 }
 
+// ---- #106: hostNotify 遵守 doneNotifyMode 与 attentionHiddenOnly ----
+{
+  let pNow106 = 50_000;
+  const notified106 = [];
+  const { ctx, disposer } = setup({
+    dedupeMs: 0,
+    watchdogIntervalMs: 0,
+    presenceTtlMs: 5000,
+    presenceNow: () => pNow106,
+    hostNotifier: {
+      supported: true,
+      platform: 'darwin',
+      notify: async (frame) => { notified106.push(frame); return { ok: true }; },
+    },
+  });
+  try {
+    // 1. doneNotifyMode='off' → 无浏览器在线也跳过 done
+    await putConfig(ctx, { enabled: true, toast: true, hostNotify: true, doneNotifyMode: 'off', webhooks: [] });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'H106-1', header: {} } });
+    await wait(20);
+    assert(notified106.length === 0, '#106 doneNotifyMode=off 时 hostNotify 跳过完成通知');
+
+    // 2. 可见但 toastCapable=false：done(hidden) 跳过，error 仍由 hostNotify 弹出
+    await putConfig(ctx, { enabled: true, toast: true, hostNotify: true, doneNotifyMode: 'hidden', attentionHiddenOnly: true, webhooks: [] });
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: { clientId: 'tab-106', visible: true, toastCapable: false },
+    }).done;
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'H106-2', header: {} } });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error' }, session: { id: 'H106-3', header: {} } });
+    await wait(20);
+    assert(notified106.length === 1 && notified106[0].sessionId === 'H106-3',
+      `#106 可见未授权浏览器时 done(hidden) 跳过而 error 仍走 hostNotify（got=${JSON.stringify(notified106.map((f) => f.sessionId))}）`);
+
+    // 3. doneNotifyMode='always' + 可见未授权 → done 触发 hostNotify
+    await putConfig(ctx, { doneNotifyMode: 'always' });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'H106-4', header: {} } });
+    await wait(20);
+    assert(notified106.length === 2 && notified106[1].sessionId === 'H106-4',
+      '#106 doneNotifyMode=always + 可见未授权时 hostNotify 推送完成通知');
+
+    // 4. attentionHiddenOnly=true + 可见 → needs-you 跳过；隐藏后补发
+    const approvalHandler106 = ctx.handlers.get('approval/request');
+    approvalHandler106({ callId: 'c106-1', toolName: 'bash', agent: { id: 'H106-5', session: { id: 'H106-5', header: {} } } }, () => 'ok');
+    await wait(20);
+    assert(notified106.length === 2, '#106 attentionHiddenOnly=true 且浏览器可见时跳过 needs-you');
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: { clientId: 'tab-106', visible: false, toastCapable: false },
+    }).done;
+    approvalHandler106({ callId: 'c106-2', toolName: 'bash', agent: { id: 'H106-6', session: { id: 'H106-6', header: {} } } }, () => 'ok');
+    await wait(20);
+    assert(notified106.length === 3 && notified106[2].sessionId === 'H106-6',
+      '#106 浏览器隐藏后 attentionHiddenOnly 放行 needs-you');
+
+    // 5. PR#121 评审修复：可见但未聚焦 (visible:true, focused:false, toastCapable:false) → done 与 needs-you 均应由 hostNotify 弹出
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: { clientId: 'tab-106', visible: true, focused: false, toastCapable: false },
+    }).done;
+    await putConfig(ctx, { doneNotifyMode: 'hidden', attentionHiddenOnly: true });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'H106-7', header: {} } });
+    approvalHandler106({ callId: 'c106-3', toolName: 'bash', agent: { id: 'H106-8', session: { id: 'H106-8', header: {} } } }, () => 'ok');
+    await wait(20);
+    assert(notified106.length === 5 && notified106[3].sessionId === 'H106-7' && notified106[4].sessionId === 'H106-8',
+      `#106 可见未聚焦且无原生弹窗能力时 done 与 needs-you 均走 hostNotify（got=${JSON.stringify(notified106.map((f) => f.sessionId))}）`);
+
+    // 6. 可见且已聚焦 (visible:true, focused:true, toastCapable:false) → done 与 needs-you 均跳过
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: { clientId: 'tab-106', visible: true, focused: true, toastCapable: false },
+    }).done;
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'H106-9', header: {} } });
+    approvalHandler106({ callId: 'c106-4', toolName: 'bash', agent: { id: 'H106-10', session: { id: 'H106-10', header: {} } } }, () => 'ok');
+    await wait(20);
+    assert(notified106.length === 5,
+      `#106 可见已聚焦时 done-focused 与 attention-focused 正常跳过（got=${JSON.stringify(notified106.map((f) => f.sessionId))}）`);
+  } finally {
+    disposer();
+  }
+}
+
+// ---- #107: Slack/Discord 不重复标题；非钉钉/企微渠道不加行尾双空格 ----
+{
+  const f107 = { id: 'f107', kind: 'done', sessionTitle: 'Deploy', note: '任务完成：「Deploy」', ts: 1700000000000 };
+  const slackReq = webhook.buildWebhookRequest(
+    { channel: 'slack', url: 'https://hooks.slack.com/services/T/B/X', template: '*{title}*\n{note}\n{time}' },
+    f107,
+  );
+  assert((slackReq.body.text.match(/Deploy/g) || []).length === 1 && !slackReq.body.text.includes('  \n'),
+    `#107 Slack 预设不重复标题且无行尾双空格（got=${JSON.stringify(slackReq.body.text)}）`);
+
+  const discordReq = webhook.buildWebhookRequest(
+    { channel: 'discord', url: 'https://discord.com/api/webhooks/1/2', template: '{title}\n{note}\n{time}' },
+    f107,
+  );
+  assert((discordReq.body.content.match(/Deploy/g) || []).length === 1 && !discordReq.body.content.includes('  \n'),
+    `#107 Discord 预设不重复标题且无行尾双空格（got=${JSON.stringify(discordReq.body.content)}）`);
+
+  const tgNoTitle = webhook.buildWebhookRequest(
+    { channel: 'telegram', url: 'https://api.telegram.org/bot123:SEC/sendMessage', template: '{note}\n{time}' },
+    f107,
+  );
+  assert(tgNoTitle.body.text.startsWith('<b>Deploy</b>\n') && !tgNoTitle.body.text.includes('###') && !tgNoTitle.body.text.includes('  \n'),
+    `#107 Telegram 无 {title} 模板加粗标题且无 Markdown/双空格（got=${JSON.stringify(tgNoTitle.body.text)}）`);
+
+  const tgWithTitle = webhook.buildWebhookRequest(
+    { channel: 'telegram', url: 'https://api.telegram.org/bot123:SEC/sendMessage', template: '{title}\n{note}' },
+    f107,
+  );
+  assert((tgWithTitle.body.text.match(/Deploy/g) || []).length === 1 && !tgWithTitle.body.text.startsWith('<b>Deploy</b>\n'),
+    `#107 Telegram 含 {title} 模板不重复前置标题（got=${JSON.stringify(tgWithTitle.body.text)}）`);
+
+  const fsReq = webhook.buildWebhookRequest(
+    { channel: 'feishu', url: 'https://open.feishu.cn/open-apis/bot/v2/hook/k', template: '{title}\n{note}\n{time}' },
+    f107,
+  );
+  const bkReq = webhook.buildWebhookRequest(
+    { channel: 'bark', url: 'https://api.day.app/dev', template: '{note}\n{time}' },
+    f107,
+  );
+  const ntReq = webhook.buildWebhookRequest(
+    { channel: 'ntfy', url: 'https://ntfy.sh/topic', template: '{note}\n{time}' },
+    f107,
+  );
+  const dtReq = webhook.buildWebhookRequest(
+    { channel: 'dingtalk', url: 'https://oapi.dingtalk.com/robot/send?access_token=x', template: '{title}\n{note}' },
+    f107,
+  );
+  const wcReq = webhook.buildWebhookRequest(
+    { channel: 'wecom', url: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x', template: '{title}\n{note}' },
+    f107,
+  );
+  assert(!fsReq.body.content.text.includes('  \n') && !bkReq.body.body.includes('  \n') && !ntReq.body.includes('  \n')
+    && dtReq.body.markdown.text.includes('  \n') && wcReq.body.markdown.content.includes('  \n'),
+  '#107 仅 dingtalk/wecom 保留行尾双空格，feishu/bark/ntfy 不再注入');
+}
+
+// ---- #108: 看门狗 waitingForUser 跨 user-questions/asked 与 session/title 保持 ----
+{
+  const { createWatchdog } = await import('../lib/host/watchdog.js');
+  let now108 = 1000;
+  const alerts108 = [];
+  const wd = createWatchdog({
+    getConfig: () => ({ watchdog: { enabled: true, stallMs: 1000, cooldownMs: 0 } }),
+    onAlert: (a) => alerts108.push(a),
+    now: () => now108,
+    checkIntervalMs: 0,
+  });
+  const sess = { id: 'WD108', header: { title: 'Test' } };
+  wd.onSessionEvent(sess, { type: 'turn/start' });
+  wd.onSessionEvent(sess, { type: 'user-questions/asked' });
+  wd.onSessionEvent(sess, { type: 'session/title', data: { title: 'Renamed' } });
+  now108 += 5000;
+  wd.scanStalls();
+  assert(alerts108.length === 0, `#108 user-questions/asked 与 session/title 不清除 waitingForUser（alerts=${alerts108.length}）`);
+  wd.onSessionEvent(sess, { type: 'user-questions/answered' });
+  now108 += 5000;
+  wd.scanStalls();
+  assert(alerts108.length === 1 && alerts108[0].subtype === 'stall',
+    `#108 user-questions/answered 后恢复 stall 检测（alerts=${alerts108.length}）`);
+
+  // PR#121 评审修复：approval/decided 与 tool/result 均应清除 waitingForUser
+  wd.onTurnIdle('WD108');
+  const sessApp = { id: 'WD108-APP', header: { title: 'Approval' } };
+  wd.onSessionEvent(sessApp, { type: 'turn/start' });
+  wd.onSessionEvent(sessApp, { type: 'approval/asked' });
+  wd.onSessionEvent(sessApp, { type: 'session/title', data: { title: 'Renamed2' } });
+  now108 += 5000;
+  wd.scanStalls();
+  assert(alerts108.length === 1, `#108 approval/asked + session/title 期间不误报 stall（alerts=${alerts108.length}）`);
+  wd.onSessionEvent(sessApp, { type: 'approval/decided' });
+  now108 += 5000;
+  wd.scanStalls();
+  assert(alerts108.length === 2 && alerts108[1].sid === 'WD108-APP',
+    `#108 approval/decided 清除 waitingForUser 并恢复 stall 检测（alerts=${alerts108.length}）`);
+
+  wd.onTurnIdle('WD108-APP');
+  const sessUq = { id: 'WD108-UQ', header: { title: 'Question' } };
+  wd.onSessionEvent(sessUq, { type: 'turn/start' });
+  wd.onSessionEvent(sessUq, { type: 'user-questions/asked' });
+  wd.onSessionEvent(sessUq, { type: 'tool/result' });
+  now108 += 5000;
+  wd.scanStalls();
+  assert(alerts108.length === 3 && alerts108[2].sid === 'WD108-UQ',
+    `#108 tool/result 清除 waitingForUser 并恢复 stall 检测（alerts=${alerts108.length}）`);
+  wd.dispose();
+}
+
+// ---- #109: store.applyPutBody 清理孤儿 routingRules[].webhookIds ----
+{
+  const { applyPutBody } = store;
+  const cur = {
+    webhooks: [{ id: 'w1', url: 'https://a.invalid/' }, { id: 'w2', url: 'https://b.invalid/' }],
+    routingRules: [
+      { id: 'r-two', enabled: true, action: 'webhooks-only', webhookIds: ['w1', 'w2'] },
+      { id: 'r-one', enabled: true, action: 'allow', webhookIds: ['w1'] },
+      { id: 'r-mute', enabled: true, action: 'mute', webhookIds: ['w1'] },
+    ],
+  };
+  const next = applyPutBody(cur, { webhooks: [{ id: 'w2', url: 'https://b.invalid/' }] });
+  const rTwo = next.routingRules.find((r) => r.id === 'r-two');
+  const rOne = next.routingRules.find((r) => r.id === 'r-one');
+  const rMute = next.routingRules.find((r) => r.id === 'r-mute');
+  assert(rTwo.enabled === true && JSON.stringify(rTwo.webhookIds) === '["w2"]',
+    '#109 删除 2 个目标之一时保留其余有效 ID 且保持启用');
+  assert(rOne.enabled === false && rOne.webhookIds.length === 0,
+    '#109 删除唯一目标时清空 webhookIds 并停用 allow/webhooks-only 规则（避免黑洞或误全量广播）');
+  assert(rMute.enabled === true && rMute.webhookIds.length === 0,
+    '#109 mute 规则仅清理孤儿 ID 不改动启用状态');
+}
+
+// ---- #110: SSE 建连时回放已有 subagentIds 快照帧 ----
+{
+  const { ctx, disposer } = setup({ dedupeMs: 0, watchdogIntervalMs: 0 });
+  try {
+    fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'SUB-REPLAY-1', header: { origin: 'subagent' } } });
+    await wait(10);
+    const sse = openStream(ctx);
+    await wait(20);
+    const frames110 = sseFrames(sse.res);
+    assert(frames110.some((f) => f.kind === 'agents' && Array.isArray(f.subagentSessionIds) && f.subagentSessionIds.includes('SUB-REPLAY-1')),
+      `#110 SSE 建连即回放 subagentIds 快照帧（got=${JSON.stringify(frames110)}）`);
+  } finally {
+    disposer();
+  }
+}
+
+// ---- #111: Host severity 映射与 sessionTitleOf 英文兜底 ----
+{
+  const { createHostNotifier } = await import('../lib/host/host-notify.js');
+  const calls111 = [];
+  const hn111 = createHostNotifier({
+    platform: 'linux',
+    env: { DISPLAY: ':0', PATH: '/usr/bin' },
+    hasBinary: () => true,
+    launch: (cmd, args) => {
+      calls111.push(args);
+      const ee = new EventEmitter();
+      ee.kill = () => {};
+      setImmediate(() => ee.emit('close', 0));
+      return ee;
+    },
+  });
+  await hn111.notify({ kind: 'remote', severity: 'error', sessionTitle: 'T', note: 'err' });
+  await hn111.notify({ kind: 'remote', severity: 'warn', sessionTitle: 'T', note: 'warn' });
+  await hn111.notify({ kind: 'remote', severity: 'info', sessionTitle: 'T', note: 'info' });
+  assert(calls111[0].includes('--urgency=critical')
+    && calls111[1].includes('--urgency=critical')
+    && calls111[2].includes('--urgency=normal'),
+  `#111 Linux notify-send 按 severity 映射 urgency（got=${JSON.stringify(calls111)}）`);
+
+  const bkErr = webhook.buildWebhookRequest({ channel: 'bark', url: 'https://api.day.app/d' }, { kind: 'remote', severity: 'error', sessionTitle: 'T', note: 'e' });
+  const bkWarn = webhook.buildWebhookRequest({ channel: 'bark', url: 'https://api.day.app/d' }, { kind: 'remote', severity: 'warn', sessionTitle: 'T', note: 'w' });
+  const bkInfo = webhook.buildWebhookRequest({ channel: 'bark', url: 'https://api.day.app/d' }, { kind: 'remote', severity: 'info', sessionTitle: 'T', note: 'i' });
+  assert(bkErr.body.level === 'timeSensitive' && bkWarn.body.level === 'timeSensitive' && bkInfo.body.level === 'active',
+    '#111 Bark 按 severity 映射 level');
+
+  const ntErr = webhook.buildWebhookRequest({ channel: 'ntfy', url: 'https://ntfy.sh/t' }, { kind: 'remote', severity: 'error', sessionTitle: 'T', note: 'e' });
+  const ntWarn = webhook.buildWebhookRequest({ channel: 'ntfy', url: 'https://ntfy.sh/t' }, { kind: 'remote', severity: 'warn', sessionTitle: 'T', note: 'w' });
+  const ntInfo = webhook.buildWebhookRequest({ channel: 'ntfy', url: 'https://ntfy.sh/t' }, { kind: 'remote', severity: 'info', sessionTitle: 'T', note: 'i' });
+  assert(ntErr.headers['X-Priority'] === '4' && ntErr.headers['X-Tags'] === 'x'
+    && ntWarn.headers['X-Priority'] === '4' && ntWarn.headers['X-Tags'] === 'warning'
+    && ntInfo.headers['X-Priority'] === '3' && ntInfo.headers['X-Tags'] === 'lighthouse',
+  '#111 ntfy 按 severity 映射 X-Priority 与 X-Tags');
+
+  const { ctx, disposer } = setup({ dedupeMs: 0, watchdogIntervalMs: 0 });
+  try {
+    await putConfig(ctx, { enabled: true, language: 'en', hostNotify: false, webhooks: [] });
+    fireAgentEvent(ctx, 'agent/error', { turn: { id: 't1' }, error: new Error('boom'), agent: { id: 'S-EN-1', session: { id: 'S-EN-1', header: {} } } });
+    fireAgentEvent(ctx, 'agent/request-error', { turn: { id: 't2' }, failure: { code: 'auth_error', message: 'bad' }, agent: { id: 'S-EN-2', session: { id: 'S-EN-2', header: {} } } });
+    await wait(20);
+    const inboxRes = await callApi(ctx, '/pharos/api/inbox', { method: 'GET' }).done;
+    const inboxItems = JSON.parse(inboxRes.body).items || [];
+    const e1 = inboxItems.find((i) => i.sessionId === 'S-EN-1');
+    const e2 = inboxItems.find((i) => i.sessionId === 'S-EN-2');
+    assert(e1?.sessionTitle === 'Session' && e2?.sessionTitle === 'Session',
+      `#111 language=en 下 agent/error 与 request/error 无标题会话兜底为 Session（got=${JSON.stringify([e1?.sessionTitle, e2?.sessionTitle])}）`);
+  } finally {
+    disposer();
+  }
+}
+
 console.log(failed === 0
   ? `\nhost.test: 全部断言通过（${passed} 项）`
   : `\nhost.test: ${failed} 项失败 / ${passed} 项通过`);
