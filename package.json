@@ -27,17 +27,13 @@
     "lib/client.js",
     "lib/host.js",
     "lib/host/",
-    "lib/settings-view.js",
-    "tools/",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "node tools/sync-settings-view.mjs",
-    "pretest": "node tools/sync-settings-view.mjs",
     "test": "node test/smoke.mjs && node test/host.test.mjs && node test/windows-notifications.test.mjs",
-    "prepublishOnly": "node tools/sync-settings-view.mjs && node test/smoke.mjs && node test/host.test.mjs && node test/windows-notifications.test.mjs"
+    "prepublishOnly": "npm test"
   },
   "keywords": [
     "deepseek-harness",
