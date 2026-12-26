@@ -278,6 +278,7 @@ if (frames && typeof frames.mapTurnEndReason === 'function') {
   const { ctx, disposer } = setup();
   const { res, done } = openStream(ctx);
   await done;
+  await putConfig(ctx, { language: 'zh' });
   const before = res.chunks.length;
   fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'S1', header: {} } });
   await wait(60);
@@ -1185,6 +1186,7 @@ if (!stats) {
   ctx.provide('sessionProjections', projections);
   const { res, done } = openStream(ctx);
   await done;
+  await putConfig(ctx, { language: 'zh' });
   const sess = { id: 'S1', header: {} };
   fireSessionEvent(ctx, { type: 'turn/start', session: sess });
   // turn/end 前推进累计：当轮 delta = uncachedInput +100 / output +100 / cacheRead +20 / cacheWrite +20 / decodeTokens +100 / decodeMs +7500
@@ -1466,7 +1468,7 @@ if (!stats) {
   // 为什么要迁移：模板是插件维护的。不迁移则老配置既被判成「自定义」（radio 显示错档），
   // 又继续按旧的折叠写法推送 —— 用户会以为根本没修好。
   const blockStart = svSrc.indexOf('var TEMPLATE_PRESET_CONCISE =');
-  const toFn = svSrc.indexOf('function templateOfPreset(p) {');
+  const toFn = svSrc.indexOf('function templateOfPreset(p, channel) {');
   let d0 = 0, blockEnd = -1;
   for (let i = svSrc.indexOf('{', toFn); i >= 0 && i < svSrc.length; i++) {
     if (svSrc[i] === '{') d0++;
@@ -2241,6 +2243,7 @@ if (!stats) {
     const { ctx, fetchStub, disposer } = setup({ dedupeMs: 20, accountAlertCooldownMs: 1000 });
     fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
     await putConfig(ctx, {
+      language: 'zh',
       webhooks: [{ name: 'acc', channel: 'generic', url: 'https://x.invalid/acc', secret: '', events: ['error'], enabled: true }],
     });
     const { res, done } = openStream(ctx);
@@ -2333,6 +2336,7 @@ if (!stats) {
     const { ctx, fetchStub, disposer } = setup({ dedupeMs: 10 });
     fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
     await putConfig(ctx, {
+      language: 'zh',
       quietHours: { enabled: true, start: '23:00', end: '08:00' },
       scheduleBypassQuietHours: false,
       webhooks: [{ name: 'sch', channel: 'generic', url: 'https://x.invalid/sch', secret: '', events: [], enabled: true }],
@@ -2507,6 +2511,7 @@ if (!stats) {
   const { ctx, disposer } = setup({ dedupeMs: 500 });
   const { res, done } = openStream(ctx);
   await done;
+  await putConfig(ctx, { language: 'zh' });
   const qHandler = ctx.handlers.get('user-questions/request');
   let nextCalls = 0;
   const req = {
@@ -3162,6 +3167,7 @@ if (!stats) {
   const { ctx, disposer } = setup({ dedupeMs: 0, watchdogIntervalMs: 0, digestCheckIntervalMs: 0 });
   const sse = callApi(ctx, '/pharos/api/stream', { waitEnd: false });
   await wait(20);
+  await putConfig(ctx, { language: 'zh' });
   fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'IB-1', header: { title: 'Inbox Test' } } });
   fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'IB-1', header: { title: 'Inbox Test' } } });
   await wait(20);
@@ -4299,6 +4305,202 @@ if (webhook) {
   const dcNoPairs = dcReq.body.content.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '');
   assert(Array.from(dcReq.body.content).length === 2000 && !/[\uD800-\uDFFF]/.test(dcNoPairs),
     `#80 Discord === 2000 码点且不切断代理对（实得 ${Array.from(dcReq.body.content).length}）`);
+}
+
+// ---- #81: host 侧 i18n（language=en / auto / zh） ----
+{
+  assert(frames.resolveHostLanguage('en') === 'en'
+    && frames.resolveHostLanguage('zh') === 'zh'
+    && frames.resolveHostLanguage('auto', { LANG: 'en_US.UTF-8' }) === 'en'
+    && frames.resolveHostLanguage('auto', { LANG: 'zh_CN.UTF-8' }) === 'zh',
+    '#81 resolveHostLanguage 正确解析 en / zh / auto');
+
+  const enDone = frames.noteFor('done', { sessionTitle: 'Deploy', durationMs: 5000, tokens: 42, cacheHitRate: 0.5, tps: 8.4, scheduled: true, language: 'en' });
+  assert(enDone === '[Scheduled] Task completed: "Deploy" (duration 5s, 42 tokens, cache 50%, 8.4 tok/s)',
+    `#81 noteFor(done, en) 英文格式正确（实得 ${enDone}）`);
+  const enErr = frames.noteFor('error', { sessionTitle: 'Build', message: 'boom', language: 'en' });
+  assert(enErr === 'Error: "Build" boom', `#81 noteFor(error, en) 正确（实得 ${enErr}）`);
+  const enNy = frames.noteFor('needs-you', { sessionTitle: 'Deploy', detail: 'Approve bash', language: 'en' });
+  assert(enNy === 'Needs your attention: "Deploy" Approve bash', `#81 noteFor(needs-you, en) 正确（实得 ${enNy}）`);
+  const enWd = frames.noteFor('watchdog', { sessionTitle: 'Deploy', detail: 'stalled', language: 'en' });
+  assert(enWd === 'Watchdog alert: "Deploy" stalled', `#81 noteFor(watchdog, en) 正确（实得 ${enWd}）`);
+  const enRemote = frames.noteFor('remote', { language: 'en' });
+  assert(enRemote === 'Remote notice', `#81 noteFor(remote, en) 正确（实得 ${enRemote}）`);
+  const enTest = frames.noteFor('test', { label: 'host', language: 'en' });
+  assert(enTest === 'Test notification (host)', `#81 noteFor(test, en) 正确（实得 ${enTest}）`);
+
+  const zhDone = frames.noteFor('done', { sessionTitle: '部署', durationMs: 5000, language: 'zh' });
+  assert(zhDone === '任务完成：「部署」（耗时 5s）', `#81 noteFor(done, zh) 与原输出逐字一致（实得 ${zhDone}）`);
+
+  const enRendered = webhook.renderTemplate('{kindLabel} | {title} | {note}', {
+    kind: 'done',
+    sessionTitle: 'Deploy',
+    durationMs: 5000,
+    tokens: 100,
+    cacheHitRate: 0.8,
+    note: frames.noteFor('done', { sessionTitle: 'Deploy', durationMs: 5000, tokens: 100, cacheHitRate: 0.8, language: 'en' }),
+  }, { language: 'en' });
+  assert(!/[\u4e00-\u9fff]/.test(enRendered) && enRendered.startsWith('Done | Deploy | Task completed'),
+    `#81 renderTemplate(en)  stripping 英文标题与统计无中文残留（实得 ${enRendered}）`);
+
+  const ib = (await import('../lib/host/inbox.js')).createInbox();
+  ib.record({ id: 'i1', kind: 'done', sessionId: 'S81', sessionTitle: 'Deploy', note: 'Task completed', ts: Date.now() });
+  const enDigest = ib.buildDigest({ language: 'en' });
+  assert(enDigest.summary.includes('1 notification while away (Done 1)') && !/[\u4e00-\u9fff]/.test(enDigest.summary),
+    `#81 inbox.buildDigest(en) 全英文（实得 ${enDigest.summary}）`);
+
+  const hnCalls = [];
+  const hn = (await import('../lib/host/host-notify.js')).createHostNotifier({
+    platform: 'linux',
+    env: { DISPLAY: ':0', PATH: '/usr/bin' },
+    hasBinary: () => true,
+    launch: (cmd, args) => {
+      hnCalls.push({ cmd, args });
+      return { once: (ev, cb) => { if (ev === 'close') setImmediate(() => cb(0)); }, kill: () => {} };
+    },
+  });
+  await hn.notify({ kind: '', sessionTitle: 'Deploy', note: '' }, { language: 'en' });
+  assert(hnCalls.length === 1 && hnCalls[0].args.at(-1) === 'Notification',
+    `#81 hostNotifier 英文兜底正文为 Notification（实得 ${JSON.stringify(hnCalls[0]?.args)}）`);
+
+  const agentTool = await import('../lib/host/agent-tool.js');
+  let capturedTitle = '';
+  const enTool = agentTool.createPharosNotifyTool({
+    getConfig: () => ({ agentNotifyTool: true, language: 'en' }),
+    dispatch: (p) => { capturedTitle = p.sessionTitle; return { frame: { id: 't81' }, accepted: true, deliveryPromise: Promise.resolve({ delivered: true }) }; },
+  });
+  await enTool.execute({ message: 'done' }, { agent: { id: 'A81', session: { id: 'A81' } } });
+  assert(capturedTitle === 'Agent notice', `#81 agent-tool 英文默认标题为 Agent notice（实得 ${capturedTitle}）`);
+
+  // host.apply 端到端 language='en' 验证：workflow / approval / account / digest
+  const { ctx, disposer } = setup({ dedupeMs: 0, watchdogIntervalMs: 0 });
+  try {
+    await putConfig(ctx, { enabled: true, language: 'en', workflowEvents: true, hostNotify: false, webhooks: [] });
+    const { res, done } = openStream(ctx);
+    await done;
+    ctx.handlers.get('approval/request')?.({ callId: 'c81', toolName: 'bash', displayReason: { zh: '运行命令', en: 'Run command' } }, { session: { id: 'S81A', header: {} } });
+    ctx.handlers.get('deepseek-account/session-expired')?.();
+    await wait(30);
+    const fs81 = sseFrames(res);
+    const nyFrame = fs81.find((x) => x.kind === 'needs-you');
+    const accFrame = fs81.find((x) => x.subtype === 'account-expired');
+    assert(nyFrame && nyFrame.note.includes('Approve bash (Run command)') && !/[\u4e00-\u9fff]/.test(nyFrame.note),
+      `#81 approval/request language=en 优先 displayReason.en（实得 ${nyFrame?.note}）`);
+    assert(accFrame && accFrame.sessionTitle === 'DeepSeek Account' && !/[\u4e00-\u9fff]/.test(accFrame.note),
+      `#81 账号告警 language=en 全英文（实得 ${accFrame?.note}）`);
+  } finally {
+    disposer();
+  }
+}
+
+// ---- #84: triggerDigest 选择可跳转 sessionId，不再固定 'digest' ----
+{
+  const { ctx, fetchStub, disposer } = setup({ dedupeMs: 0, watchdogIntervalMs: 0 });
+  try {
+    fetchStub.setImpl(async () => ({ ok: true, status: 200, text: async () => '{}' }));
+    await putConfig(ctx, {
+      enabled: true,
+      language: 'en',
+      hostNotify: false,
+      webhooks: [{ id: 'w84', channel: 'generic', url: 'https://example.invalid/hook', enabled: true }],
+    });
+    const { res, done } = openStream(ctx);
+    await done;
+    fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'REAL-84', header: {} } });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'REAL-84', header: {} } });
+    await wait(20);
+    await callApi(ctx, '/pharos/api/inbox/digest', { method: 'POST', headers: { 'content-type': 'application/json' }, body: {} }).done;
+    const dFrame1 = sseFrames(res).filter((f) => f.subtype === 'digest').at(-1);
+    assert(dFrame1 && dFrame1.sessionId === 'REAL-84' && dFrame1.sessionTitle === 'Away digest',
+      `#84 digest 帧复用最近可跳转 sessionId 且使用本地化标题（实得 sid=${dFrame1?.sessionId}, title=${dFrame1?.sessionTitle}）`);
+
+    // 仅含合成 sessionId（如 account）时，digest.sessionId 应为 '' 而非 'digest'
+    await callApi(ctx, '/pharos/api/inbox', { method: 'DELETE' }).done;
+    ctx.handlers.get('deepseek-account/session-expired')?.();
+    await wait(20);
+    await callApi(ctx, '/pharos/api/inbox/digest', { method: 'POST', headers: { 'content-type': 'application/json' }, body: {} }).done;
+    const dFrame2 = sseFrames(res).filter((f) => f.subtype === 'digest').at(-1);
+    assert(dFrame2 && dFrame2.sessionId === '' && dFrame2.sessionId !== 'digest',
+      `#84 无可跳转会话时 digest.sessionId 为空而非 'digest'（实得 ${JSON.stringify(dFrame2?.sessionId)}）`);
+  } finally {
+    disposer();
+  }
+}
+
+// ---- #94: POST /pharos/api/trigger 返回 delivered 与 reason ----
+{
+  const { ctx, fetchStub, disposer } = setup({ dedupeMs: 3000, watchdogIntervalMs: 0, hostNotifier: { supported: false, platform: 'linux', notify: async () => ({ ok: false }) } });
+  try {
+    // 1. 无渠道 → delivered:false, reason:'no-channel'
+    await putConfig(ctx, { enabled: true, hostNotify: false, webhooks: [] });
+    const t1 = JSON.parse((await callApi(ctx, '/pharos/api/trigger', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { body: 'm1', sessionId: 'T94-1' },
+    }).done).body);
+    assert(t1.ok === true && t1.delivered === false && t1.reason === 'no-channel' && typeof t1.id === 'string',
+      `#94 无渠道 trigger 返回 delivered=false/no-channel（${JSON.stringify(t1)}）`);
+
+    // 2. 去重 → delivered:false, reason:'deduped', id:null
+    const t2 = JSON.parse((await callApi(ctx, '/pharos/api/trigger', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { body: 'm1', sessionId: 'T94-1' },
+    }).done).body);
+    assert(t2.ok === true && t2.delivered === false && t2.reason === 'deduped' && t2.id === null,
+      `#94 去重 trigger 返回 delivered=false/deduped/id=null（${JSON.stringify(t2)}）`);
+
+    // 3. 主开关关闭 → delivered:false, reason:'disabled'
+    await putConfig(ctx, { enabled: false });
+    const t3 = JSON.parse((await callApi(ctx, '/pharos/api/trigger', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { body: 'm2', sessionId: 'T94-2' },
+    }).done).body);
+    assert(t3.ok === true && t3.delivered === false && t3.reason === 'disabled',
+      `#94 disabled trigger 返回 delivered=false/disabled（${JSON.stringify(t3)}）`);
+
+    // 4. 配 webhook 且成功 → delivered:true
+    fetchStub.setImpl(async () => ({ ok: true, status: 200, text: async () => '{}' }));
+    await putConfig(ctx, { enabled: true, webhooks: [{ id: 'w94', channel: 'generic', url: 'https://example.invalid/hook', enabled: true }] });
+    const t4 = JSON.parse((await callApi(ctx, '/pharos/api/trigger', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { body: 'm3', sessionId: 'T94-3' },
+    }).done).body);
+    assert(t4.ok === true && t4.delivered === true && !t4.reason && typeof t4.id === 'string',
+      `#94 成功送达 trigger 返回 delivered=true（${JSON.stringify(t4)}）`);
+  } finally {
+    disposer();
+  }
+}
+
+// ---- #95: watchdog active 上限、TTL 与最大重复 stall 告警清理 ----
+{
+  const watchdog = await import('../lib/host/watchdog.js');
+  let fakeNow = 1000;
+  const alerts95 = [];
+  const wd95 = watchdog.createWatchdog({
+    getConfig: () => ({ watchdog: { enabled: true, stallMs: 1000, cooldownMs: 1000 } }),
+    onAlert: (a) => alerts95.push(a),
+    now: () => fakeNow,
+    checkIntervalMs: 0,
+    maxActive: 3,
+    maxEntryTtlMs: 10_000,
+    maxStallAlerts: 2,
+  });
+  for (let i = 1; i <= 5; i++) {
+    wd95.onSessionEvent({ id: `W${i}` }, { type: 'turn/start' });
+  }
+  assert(wd95.size() === 3, `#95 watchdog active.size 受 maxActive=3 约束（实得 ${wd95.size()}）`);
+
+  // stall 告警达到 maxStallAlerts=2 后自动停止并清理
+  fakeNow = 3000;
+  wd95.scanStalls();
+  assert(alerts95.length === 3 && wd95.size() === 3, '#95 第 1 次 stall 告警 3 个活跃会话');
+  fakeNow = 5000;
+  wd95.scanStalls();
+  assert(alerts95.length === 6 && wd95.size() === 0, '#95 达 maxStallAlerts=2 后自动清理活跃表');
+
+  // TTL 清理（即使超过 stallMs 未触发告警也会被淘汰）
+  wd95.onSessionEvent({ id: 'TTL1' }, { type: 'turn/start' });
+  assert(wd95.size() === 1, '#95 TTL 测试条目已登记');
+  fakeNow += 15_000;
+  wd95.scanStalls();
+  assert(wd95.size() === 0, '#95 超过 maxEntryTtlMs 的条目在 scanStalls 时被清理');
+  wd95.dispose();
 }
 
 console.log(failed === 0
