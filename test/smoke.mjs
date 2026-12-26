@@ -2939,8 +2939,9 @@ if (!m1Ready) {
     const api = r.context.window.__dshPharos;
     const es = r.ES.instances.at(-1);
 
-    m1a(api.config().subagentFilterMode === 'all', 'Issue #49: 默认 subagentFilterMode=all');
-    m1a(api.config().skipImManagedWebhooks === false, 'Issue #50: 默认 skipImManagedWebhooks=false');
+    m1a(api.config().subagentFilterMode === 'done-only', 'Issue #49: 默认 subagentFilterMode=done-only');
+    m1a(api.config().skipImManagedWebhooks === true, 'Issue #50: 默认 skipImManagedWebhooks=true');
+    m1a(api.config().awayDigest === true, 'Issue #65: 默认 awayDigest=true');
     api.setConfig({ skipSubagents: false });
     m1a(api.config().subagentFilterMode === 'none', 'Issue #49: skipSubagents=false 兼容映射为 none');
     api.setConfig({ subagentFilterMode: 'done-only', doneNotifyMode: 'always', minIntervalMs: 0 });
