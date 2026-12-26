@@ -3772,6 +3772,185 @@ if (!m1Ready) {
           '#87 标签页可见时正常弹出浏览器通知');
         ui87.teardown();
       }
+
+      // ---- PR#102-1: 被静默的 SSE 帧同样触发 pharos:inbox-update，silent/agents/digest 不触发 ----
+      {
+        const rInb = m1Reload({ bag: { pageFocus: false } });
+        const events = [];
+        rInb.context.document.addEventListener('pharos:inbox-update', (ev) => events.push(ev.detail));
+        const uiInb = m1Apply(rInb, { extraRows: {} });
+        const esInb = rInb.ES.instances.at(-1);
+        rInb.context.window.__dshPharos.setConfig({
+          enabled: false,
+          quietHours: { enabled: true, start: '00:00', end: '23:59' },
+        });
+        esInb.dispatch(m1Frame('done', 'INB-1', 'suppressed-disabled'), 'pharos');
+        esInb.dispatch(m1Frame('error', 'INB-2', 'suppressed-desktop', { desktopSuppressed: true }), 'pharos');
+        esInb.dispatch(m1Frame('done', 'INB-3', 'silent-skip', { silent: true }), 'pharos');
+        esInb.dispatch(m1Frame('agents', 'agents', '', { subagentSessionIds: [] }), 'pharos');
+        esInb.dispatch(m1Frame('remote', 'INB-4', 'digest-skip', { subtype: 'digest' }), 'pharos');
+        m1a(events.length === 2,
+          `PR#102-1 被静默非 silent 帧仍触发 pharos:inbox-update，且忽略 silent/agents/digest（count=${events.length}）`);
+        rInb.context.window.__dshPharos.resetConfig();
+        uiInb.teardown();
+      }
+
+      // ---- PR#102-2: 单条标已读不切回 loading；并发 append 过期响应被丢弃且复位 inboxBusy ----
+      {
+        const origUseState = reactMock.useState;
+        const origUseRef = reactMock.useRef;
+        const origFetch = viewSandbox.fetch;
+        const refStore = [];
+        const stateStore = {};
+        const inboxStateHistory = [];
+        const pendingGets = [];
+        let renderSeqState = 0;
+        let renderSeqRef = 0;
+        const dcR2 = internals.defaultConfig();
+        const seedItem = { id: 'it-r2-1', kind: 'done', sessionId: 'SR2', sessionTitle: 'R2', note: 'n1', ts: 1700000000000, read: false };
+        Object.assign(stateStore, {
+          0: { ...dcR2, language: 'en' },
+          1: [],
+          2: 'ok',
+          14: [seedItem],
+          15: 1,
+          20: 'ok',
+          21: false,
+          22: 2,
+          23: true,
+        });
+        reactMock.useRef = (init) => {
+          const i = renderSeqRef++;
+          if (!(i in refStore)) refStore[i] = { current: init };
+          return refStore[i];
+        };
+        reactMock.useState = (init) => {
+          const i = renderSeqState++;
+          if (!(i in stateStore)) stateStore[i] = typeof init === 'function' ? init() : init;
+          const setter = (valOrFn) => {
+            const next = typeof valOrFn === 'function' ? valOrFn(stateStore[i]) : valOrFn;
+            stateStore[i] = next;
+            if (i === 20) inboxStateHistory.push(next);
+          };
+          return [stateStore[i], setter];
+        };
+        viewSandbox.fetch = (url, init) => {
+          const u = String(url);
+          if (u.includes('/pharos/api/inbox/read') && init?.method === 'POST') {
+            return Promise.resolve({ ok: true, status: 200, json: async () => ({ unreadCount: 0 }) });
+          }
+          if (u.includes('/pharos/api/inbox')) {
+            return new Promise((resolve) => {
+              pendingGets.push({ url: u, resolve: (payload) => resolve({ ok: true, status: 200, json: async () => payload }) });
+            });
+          }
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+        };
+        const renderR2 = () => {
+          renderSeqState = 0;
+          renderSeqRef = 0;
+          return internals.PharosSettingsView();
+        };
+        const findR2 = (root, pred, acc = []) => {
+          if (!root || typeof root !== 'object') return acc;
+          if (Array.isArray(root)) { root.forEach((c) => findR2(c, pred, acc)); return acc; }
+          if (pred(root)) acc.push(root);
+          if (root.children !== undefined) findR2(root.children, pred, acc);
+          else if (root.props && root.props.children !== undefined) findR2(root.props.children, pred, acc);
+          return acc;
+        };
+        try {
+          // ① 单条标已读触发静默刷新，不将 inboxState 切为 'loading'
+          const t1 = renderR2();
+          const readBtnR2 = findR2(t1, (n) => n.props && n.props['data-pharos-inbox-read'] === 'it-r2-1')[0];
+          readBtnR2.props.onClick();
+          await m1Wait(10);
+          pendingGets.shift()?.resolve({ items: [{ ...seedItem, read: true }], total: 2, hasMore: true, unreadCount: 0 });
+          await m1Wait(10);
+          m1a(!inboxStateHistory.includes('loading') && stateStore[20] === 'ok' && stateStore[15] === 0,
+            `PR#102-2 单条标已读走静默刷新不切回 loading（history=${JSON.stringify(inboxStateHistory)}）`);
+
+          // ② 并发竞态：先发 append（加载更多），后发全量刷新先返回，再返回过期 append → 保留新列表且复位 inboxBusy
+          const t2 = renderR2();
+          const moreBtnR2 = findR2(t2, (n) => n.props && Object.prototype.hasOwnProperty.call(n.props, 'data-pharos-inbox-more'))[0];
+          moreBtnR2.props.onClick();
+          const staleAppend = pendingGets.shift();
+          const t3 = renderR2();
+          const inboxSecR2 = findR2(t3, (n) => n.props && n.props['data-pharos-section'] === 'inbox')[0];
+          const refreshBtnR2 = findR2(inboxSecR2, (n) => n.type === 'button' && n.children?.join?.('') === 'Refresh')[0];
+          refreshBtnR2.props.disabled = false;
+          refreshBtnR2.props.onClick();
+          const freshRefresh = pendingGets.shift();
+          freshRefresh?.resolve({ items: [{ ...seedItem, id: 'fresh-1' }], total: 1, hasMore: false, unreadCount: 0 });
+          await m1Wait(10);
+          staleAppend?.resolve({ items: [{ ...seedItem, id: 'stale-2' }], total: 2, hasMore: false, unreadCount: 1 });
+          await m1Wait(10);
+          m1a(stateStore[14].length === 1 && stateStore[14][0].id === 'fresh-1' && stateStore[21] === false,
+            `PR#102-2 过期 append 响应被忽略且复位 inboxBusy（items=${JSON.stringify(stateStore[14].map((x) => x.id))}, busy=${stateStore[21]}）`);
+        } finally {
+          reactMock.useState = origUseState;
+          reactMock.useRef = origUseRef;
+          viewSandbox.fetch = origFetch;
+        }
+      }
+
+      // ---- PR#102-3: host-notify-yield 不吞 reAlert；Linux 隐藏页保留 chime，macOS 不双响 ----
+      {
+        const makePlatformHostNotify = (platform) => m1Reload({
+          bag: { pageFocus: false, notifPerm: 'granted' },
+          userAgent: platform === 'darwin'
+            ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)'
+            : 'Mozilla/5.0 (X11; Linux x86_64)',
+          fetch: async (url) => {
+            if (String(url).includes('/pharos/api/config')) {
+              return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  enabled: true,
+                  toast: true,
+                  sound: true,
+                  hostNotify: true,
+                  hostNotifySupported: true,
+                  hostPlatform: platform,
+                  reAlertMs: 30,
+                  quietHours: { enabled: false, start: '23:00', end: '08:00' },
+                }),
+              };
+            }
+            return { ok: true, status: 200, json: async () => ({ ok: true, active: false }) };
+          },
+        });
+
+        // macOS：初次提醒让位且不响 chime；reAlert 二次提醒不让位
+        const rMac = makePlatformHostNotify('darwin');
+        rMac.bag.visibilityState = 'hidden';
+        const uiMac = m1Apply(rMac, { extraRows: { B: { id: 'B', displayTitle: '会话B' } } });
+        await m1Wait(30);
+        uiMac.tick(); // 清理 baseline
+        const beforeMacAudio = rMac.bag.audioCtx;
+        rMac.ES.instances.at(-1).dispatch(m1Frame('error', 'E-MAC', 'boom'), 'pharos');
+        m1a(rMac.bag.notifications.length === 0 && rMac.bag.audioCtx === beforeMacAudio,
+          `PR#102-3 macOS 隐藏页 hostNotify 让位且不重复播放浏览器提示音（notifs=${rMac.bag.notifications.length}, audioDelta=${rMac.bag.audioCtx - beforeMacAudio}）`);
+        uiMac.status.set('B', { running: true, pendingInteraction: { kind: 'approval', toolName: 'bash', key: 'ra-mac' }, completionUnread: false });
+        uiMac.tick();
+        m1a(rMac.bag.notifications.length === 0, 'PR#102-3 初次 needs-you 提醒在隐藏页正常让位');
+        await m1Wait(80);
+        m1a(rMac.bag.notifications.length === 1 && /仍未处理/.test(rMac.bag.notifications[0].body),
+          `PR#102-3 隐藏页 reAlert 二次提醒不被 host-notify-yield 吞掉（notifs=${JSON.stringify(rMac.bag.notifications)}）`);
+        uiMac.teardown();
+
+        // Linux：隐藏页通知让位，但保留浏览器提示音（notify-send 无声音）
+        const rLin = makePlatformHostNotify('linux');
+        rLin.bag.visibilityState = 'hidden';
+        const uiLin = m1Apply(rLin, { extraRows: {} });
+        await m1Wait(30);
+        const beforeLinAudio = rLin.bag.audioCtx;
+        rLin.ES.instances.at(-1).dispatch(m1Frame('error', 'E-LIN', 'boom'), 'pharos');
+        m1a(rLin.bag.notifications.length === 0 && rLin.bag.audioCtx > beforeLinAudio,
+          `PR#102-3 Linux 隐藏页 hostNotify 让位时保留浏览器提示音（notifs=${rLin.bag.notifications.length}, audioDelta=${rLin.bag.audioCtx - beforeLinAudio}）`);
+        uiLin.teardown();
+      }
     }
   }
 }

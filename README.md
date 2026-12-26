@@ -67,10 +67,12 @@ v0.4 起：host 半在线时以服务端配置为准（`/pharos/api/config`，�
 - **通知收件箱与离开摘要**（v0.8.0）：host 内存保留最近 100 条非静默通知（**重启清空**），支持 `GET /pharos/api/inbox`、`POST /pharos/api/inbox/read`、`POST /pharos/api/inbox/digest`、`DELETE /pharos/api/inbox`。开启 `awayDigest` 后，安静时段结束会自动汇总未读抑制记录并推送摘要（若摘要被策略抑制则保留未读不误标已读）。
 - **`pharos_notify` Agent 主动通知工具**（v0.8.0，默认开启）：通过 `agentNotifyTool` 控制；启用时模型可主动调用 `pharos_notify({ message, title?, level? })` 向你发提醒，同会话 10 秒冷却（被策略抑制的调用不消耗冷却）。
 - **消息格式三档**（v0.6.2）：简洁（默认）/ 详细 / 自定义 —— 自定义档展开模板编辑区，可用 `{title}{note}{kind}{kindLabel}{summary}{duration}{tokens}{cache}{tps}{sessionId}{sessionTitle}{cwd}{branch}{workspace}{time}` 等变量自行排版。`generic` 通道默认剥离 `cwd`/`branch` 隐私字段（仅模板引用或 `includeLocation: true` 时保留）。模板里**每写一行就是消息里的一行**（渲染层会自动补钉钉要求的硬换行，无需写尾随空格）；旧版本的预设模板在打开设置页时会自动升级到当前写法。
-  - **通用 Webhook 签名（Standard Webhooks v1.0.0）**：`generic` 通道配置了非空 `secret` 时，会自动附带 `webhook-id`（`frame.id`，跨重试不变）、`webhook-timestamp`（Unix 秒，每次重试更新）与 `webhook-signature`（`v1,<base64>`）。密钥支持 `whsec_<base64>`（去前缀后 Base64 解码）或普通 UTF-8 字符串；未配置 `secret` 时保持无签名原行为。接收端验签示例（Node.js）：
+  - **通用 Webhook 签名（Standard Webhooks v1.0.0）**：`generic` 通道配置了非空 `secret` 时，会自动附带 `webhook-id`（`frame.id`，跨重试不变）、`webhook-timestamp`（Unix 秒，每次重试更新）与 `webhook-signature`（`v1,<base64>`）。密钥支持 `whsec_<base64>`（去前缀后 Base64 解码）或普通 UTF-8 字符串；未配置 `secret` 时保持无签名原行为。生产接收端需校验 `webhook-timestamp` 时间窗（如 ±5 分钟）并用 `webhook-id` 做幂等去重，以防重放攻击。接收端验签示例（Node.js）：
     ```js
     import { createHmac, timingSafeEqual } from 'node:crypto';
-    function verify(secret, headers, rawBody) {
+    function verify(secret, headers, rawBody, maxSkewSec = 300) {
+      const ts = Number(headers['webhook-timestamp']);
+      if (!Number.isFinite(ts) || Math.abs(Date.now() / 1000 - ts) > maxSkewSec) return false;
       const key = secret.startsWith('whsec_') ? Buffer.from(secret.slice(6), 'base64') : Buffer.from(secret, 'utf8');
       const expected = 'v1,' + createHmac('sha256', key)
         .update(`${headers['webhook-id']}.${headers['webhook-timestamp']}.${rawBody}`, 'utf8')

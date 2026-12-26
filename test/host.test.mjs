@@ -4704,6 +4704,41 @@ if (webhook) {
   listeners96[0]({ id: 'bp7', kind: 'done' }); // dropped=3 → 断开
   assert(writes === 4 && ended === true, `#96 SSE 持续背压达到上限后自动断开慢连接（writes=${writes}, ended=${ended}）`);
   dispose96();
+
+  // PR#102-5: nativeActivations 多条回放时，前一条 write 抛错断开后不再对同一 client 继续 write
+  let capturedOnEvent = null;
+  let replayHandler = null;
+  const disposeReplay = routesMod.registerRoutes({
+    webServer: { register: (entry) => { replayHandler = entry.handler; return () => {}; } },
+    store: { getConfig: () => ({ enabled: true, autoFocus: false }) },
+    bus: { subscribe: () => () => {} },
+    dispatch: () => null,
+    nativeBrokerFactory: ({ onEvent }) => {
+      capturedOnEvent = onEvent;
+      return { supported: true, debug: () => ({}), release: async () => {}, peek: () => null, activate: () => null, dispose: () => {} };
+    },
+  });
+  capturedOnEvent({ event: 'activated', key: 'rk1', sessionId: 'S1', clientId: 'c1', autoFocus: false });
+  capturedOnEvent({ event: 'activated', key: 'rk2', sessionId: 'S2', clientId: 'c1', autoFocus: false });
+  await wait(10);
+  let replayWrites = 0;
+  let replayEnded = false;
+  replayHandler(
+    { method: 'GET', url: '/pharos/api/stream', headers: { host: '127.0.0.1:8080' }, socket: { remoteAddress: '127.0.0.1' }, on: () => {} },
+    {
+      writeHead: () => {},
+      write: () => {
+        replayWrites += 1;
+        if (replayWrites === 2) throw new Error('broken pipe');
+        return true;
+      },
+      end: () => { replayEnded = true; },
+      on: () => {},
+    },
+  );
+  assert(replayWrites === 2 && replayEnded === true,
+    `#96 SSE nativeActivations 回放失败断开后不再继续写入（writes=${replayWrites}, ended=${replayEnded}）`);
+  disposeReplay();
 }
 
 console.log(failed === 0
