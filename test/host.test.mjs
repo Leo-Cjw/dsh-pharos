@@ -154,7 +154,7 @@ const profileName = 'test';
 const profileDir = path.join(DSH_HOME, 'profiles', profileName);
 fs.mkdirSync(profileDir, { recursive: true });
 
-function setup({ dedupeMs, accountAlertCooldownMs, watchdogIntervalMs, hostNotifier, webhookLookup, profileContext, config } = {}) {
+function setup({ dedupeMs, accountAlertCooldownMs, watchdogIntervalMs, hostNotifier, webhookLookup, profileContext, config, presenceTtlMs, presenceNow } = {}) {
   // 隔离：每个测试独立 store，落盘文件一律重置（避免前段配置——quietHours/apiToken/
   // jobEvents——泄漏到后段）
   try { fs.rmSync(path.join(profileDir, 'pharos.json'), { force: true }); } catch { /* */ }
@@ -172,6 +172,8 @@ function setup({ dedupeMs, accountAlertCooldownMs, watchdogIntervalMs, hostNotif
     ...(accountAlertCooldownMs !== undefined ? { accountAlertCooldownMs } : {}),
     ...(watchdogIntervalMs !== undefined ? { watchdogIntervalMs } : {}),
     ...(hostNotifier !== undefined ? { hostNotifier } : {}),
+    ...(presenceTtlMs !== undefined ? { presenceTtlMs } : {}),
+    ...(presenceNow !== undefined ? { presenceNow } : {}),
     webhookLookup: webhookLookup ?? (async () => [{ address: '93.184.216.34', family: 4 }]),
     webhookFetch: fetchStub,
   });
@@ -4501,6 +4503,207 @@ if (webhook) {
   wd95.scanStalls();
   assert(wd95.size() === 0, '#95 超过 maxEntryTtlMs 的条目在 scanStalls 时被清理');
   wd95.dispose();
+}
+
+// ---- #86: 收件箱分页（limit/offset/unreadOnly/total/hasMore/maxSize） ----
+{
+  const inboxMod = await import('../lib/host/inbox.js');
+  const ib = inboxMod.createInbox({ maxSize: 30 });
+  for (let i = 1; i <= 35; i++) {
+    ib.record({ id: `I${i}`, kind: 'done', sessionId: `S${i}`, sessionTitle: `Session ${i}`, note: `n${i}`, ts: 1000 + i });
+  }
+  ib.markRead(['I35']);
+  const p1 = ib.list({ limit: 10, offset: 0 });
+  assert(p1.items.length === 10 && p1.total === 30 && p1.hasMore === true && p1.maxSize === 30 && p1.unreadCount === 29 && p1.items[0].id === 'I35',
+    `#86 inbox.list 首页分页与统计准确（len=${p1.items.length}, total=${p1.total}, unread=${p1.unreadCount}, first=${p1.items[0]?.id}）`);
+  const p2 = ib.list({ limit: 10, offset: 25 });
+  assert(p2.items.length === 5 && p2.hasMore === false && p2.items[0].id === 'I10',
+    `#86 inbox.list 末页分页准确（len=${p2.items.length}, hasMore=${p2.hasMore}, first=${p2.items[0]?.id}）`);
+  const pOver = ib.list({ limit: 999, offset: 100 });
+  assert(pOver.items.length === 0 && pOver.limit === 30 && pOver.total === 30 && pOver.hasMore === false && pOver.unreadCount === 29,
+    `#86 inbox.list 越界 limit/offset 钳位与统计准确（${JSON.stringify({ len: pOver.items.length, limit: pOver.limit, total: pOver.total, hasMore: pOver.hasMore })}）`);
+  const pUnread = ib.list({ unreadOnly: true, limit: 5, offset: 0 });
+  assert(pUnread.total === 29 && pUnread.items[0].id === 'I34',
+    `#86 inbox.list unreadOnly 过滤准确（total=${pUnread.total}, first=${pUnread.items[0]?.id}）`);
+
+  const { ctx, disposer } = setup({ dedupeMs: 0, watchdogIntervalMs: 0 });
+  try {
+    for (let i = 1; i <= 25; i++) {
+      fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: `IP-${i}`, header: {} } });
+    }
+    await wait(20);
+    const r1 = JSON.parse((await callApi(ctx, '/pharos/api/inbox?limit=10&offset=0').done).body);
+    const r2 = JSON.parse((await callApi(ctx, '/pharos/api/inbox?limit=10&offset=20').done).body);
+    assert(r1.items.length === 10 && r1.total === 25 && r1.hasMore === true && r2.items.length === 5 && r2.hasMore === false && r2.unreadCount === 25,
+      `#86 GET /pharos/api/inbox?limit=&offset= 分页生效（r1=${r1.items.length}/${r1.total}/${r1.hasMore}, r2=${r2.items.length}/${r2.hasMore}）`);
+  } finally {
+    disposer();
+  }
+}
+
+// ---- #87: hostNotify 浏览器在场让位（POST /pharos/api/presence + TTL + unload） ----
+{
+  let pNow = 10_000;
+  const notified87 = [];
+  const { ctx, disposer } = setup({
+    dedupeMs: 0,
+    watchdogIntervalMs: 0,
+    presenceTtlMs: 5000,
+    presenceNow: () => pNow,
+    hostNotifier: {
+      supported: true,
+      platform: 'darwin',
+      notify: async (frame) => { notified87.push(frame); return { ok: true }; },
+    },
+  });
+  try {
+    await putConfig(ctx, { enabled: true, toast: true, hostNotify: true, webhooks: [] });
+    // 1. 可见且可弹 toast 的浏览器在场 → hostNotify 让位
+    const pr1 = await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: { clientId: 'tab-1', visible: true, toastCapable: true },
+    }).done;
+    assert(pr1.state.status === 200 && JSON.parse(pr1.body).active === true, '#87 POST /presence 记录可见浏览器在场');
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'HN87-1', header: {} } });
+    await wait(20);
+    assert(notified87.length === 0, '#87 可见浏览器在场时 hostNotify 自动让位');
+
+    // 2. 切换隐藏 → hostNotify 补位
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: { clientId: 'tab-1', visible: false, toastCapable: true },
+    }).done;
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'HN87-2', header: {} } });
+    await wait(20);
+    assert(notified87.length === 1 && notified87[0].sessionId === 'HN87-2', '#87 浏览器隐藏后 hostNotify 自动补位');
+
+    // 3. 重新可见后 TTL 过期 → hostNotify 补位
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: { clientId: 'tab-1', visible: true, toastCapable: true },
+    }).done;
+    pNow += 6000;
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'HN87-3', header: {} } });
+    await wait(20);
+    assert(notified87.length === 2 && notified87[1].sessionId === 'HN87-3', '#87 心跳过期后 hostNotify 自动补位');
+
+    // 4. unload=true → 立即移出在场表并补位
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: { clientId: 'tab-2', visible: true, toastCapable: true },
+    }).done;
+    const prUnload = await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: { clientId: 'tab-2', unload: true },
+    }).done;
+    assert(JSON.parse(prUnload.body).active === false, '#87 unload=true 清除在线客户端');
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'HN87-4', header: {} } });
+    await wait(20);
+    assert(notified87.length === 3, '#87 unload 后 hostNotify 自动补位');
+  } finally {
+    disposer();
+  }
+}
+
+// ---- #88: 通用 Webhook Standard Webhooks 签名（含 whsec_ 与重试更新 timestamp） ----
+{
+  const cryptoMod = await import('node:crypto');
+  const frame88 = { id: 'msg-88', kind: 'done', sessionId: 'S88', sessionTitle: 'Deploy', note: 'ok', ts: 1700000000000 };
+  const rawKey = Buffer.from('my-super-secret-bytes');
+  const whsec = `whsec_${rawKey.toString('base64')}`;
+  const reqSigned = webhook.buildWebhookRequest(
+    { channel: 'generic', url: 'https://example.invalid/hook', secret: whsec },
+    frame88,
+    { now: 1_700_000_000_000 },
+  );
+  const rawBody = JSON.stringify(reqSigned.body);
+  const expectedSig = 'v1,' + cryptoMod.createHmac('sha256', rawKey)
+    .update(`${reqSigned.headers['webhook-id']}.${reqSigned.headers['webhook-timestamp']}.${rawBody}`, 'utf8')
+    .digest('base64');
+  assert(reqSigned.headers['webhook-id'] === 'msg-88'
+    && reqSigned.headers['webhook-timestamp'] === '1700000000'
+    && reqSigned.headers['webhook-signature'] === expectedSig,
+    '#88 generic + whsec_ secret 输出符合 Standard Webhooks 的签名头且独立验签通过');
+
+  // 重试时 webhook-id 不变，timestamp 与 signature 随时间更新
+  let fakeClock = 1_700_000_010_000;
+  const seenHeaders = [];
+  const sender88 = webhook.createWebhookSender({
+    maxRetries: 1,
+    backoffMs: 1,
+    now: () => fakeClock,
+    randomImpl: () => 0,
+    delayImpl: async () => { fakeClock += 5000; },
+    lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetchImpl: async (_url, init) => {
+      seenHeaders.push({ headers: init.headers, body: init.body });
+      return seenHeaders.length === 1
+        ? { ok: false, status: 500, headers: { get: () => null }, text: async () => 'err' }
+        : { ok: true, status: 200, text: async () => '{}' };
+    },
+  });
+  const res88 = await sender88.send({ id: 'w88', channel: 'generic', url: 'https://example.invalid/hook', secret: 'plain-secret' }, frame88);
+  assert(res88.status === 'sent' && seenHeaders.length === 2
+    && seenHeaders[0].headers['webhook-id'] === 'msg-88'
+    && seenHeaders[1].headers['webhook-id'] === 'msg-88'
+    && seenHeaders[0].headers['webhook-timestamp'] === '1700000010'
+    && seenHeaders[1].headers['webhook-timestamp'] === '1700000015'
+    && seenHeaders[0].headers['webhook-signature'] !== seenHeaders[1].headers['webhook-signature'],
+    '#88 跨重试 webhook-id 保持不变，timestamp 与 signature 随重试更新');
+  const expectedPlain1 = 'v1,' + cryptoMod.createHmac('sha256', Buffer.from('plain-secret', 'utf8'))
+    .update(`msg-88.1700000015.${seenHeaders[1].body}`, 'utf8')
+    .digest('base64');
+  assert(seenHeaders[1].headers['webhook-signature'] === expectedPlain1, '#88 普通 UTF-8 secret 重试签名独立验签通过');
+
+  // 无 secret 与非 generic 渠道不带 Standard Webhooks 头
+  const reqNoSec = webhook.buildWebhookRequest({ channel: 'generic', url: 'https://example.invalid/hook', secret: '' }, frame88);
+  const reqSlack = webhook.buildWebhookRequest({ channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: 'x' }, frame88);
+  assert(!('webhook-signature' in reqNoSec.headers) && !('webhook-id' in reqNoSec.headers)
+    && !('webhook-signature' in reqSlack.headers) && !('webhook-id' in reqSlack.headers),
+    '#88 未设 secret 的 generic 与非 generic 渠道不添加 Standard Webhooks 头');
+}
+
+// ---- #96 (host): SSE 广播背压检测与 drain 恢复 / 断开慢连接 ----
+{
+  const routesMod = await import('../lib/host/routes.js');
+  const listeners96 = [];
+  let registeredHandler96 = null;
+  const fakeBus96 = { subscribe: (fn) => { listeners96.push(fn); return () => {}; } };
+  const dispose96 = routesMod.registerRoutes({
+    webServer: { register: (entry) => { registeredHandler96 = entry.handler; return () => {}; } },
+    store: { getConfig: () => ({ enabled: true }) },
+    bus: fakeBus96,
+    dispatch: () => null,
+    maxSseBackpressureDrops: 3,
+    nativeBrokerFactory: () => ({ supported: false, debug: () => ({}), release: async () => {}, peek: () => null, activate: () => null, dispose: () => {} }),
+  });
+  const req96 = { method: 'GET', url: '/pharos/api/stream', headers: { host: '127.0.0.1:8080' }, socket: { remoteAddress: '127.0.0.1' }, on: () => {} };
+  const resHandlers = {};
+  let writes = 0;
+  let ended = false;
+  let allowWrite = true;
+  const res96 = {
+    writeHead: () => {},
+    write: () => { writes += 1; return allowWrite; },
+    end: () => { ended = true; },
+    on: (ev, cb) => { resHandlers[ev] = cb; },
+  };
+  registeredHandler96(req96, res96);
+  allowWrite = false;
+  listeners96[0]({ id: 'bp1', kind: 'done' }); // writes=2, 返回 false 进入背压
+  listeners96[0]({ id: 'bp2', kind: 'done' }); // dropped=1, 跳过 write
+  assert(writes === 2 && !ended, `#96 SSE 背压期间暂停写入不积压（writes=${writes}, ended=${ended}）`);
+  resHandlers.drain?.();
+  allowWrite = true;
+  listeners96[0]({ id: 'bp3', kind: 'done' }); // 恢复写入
+  assert(writes === 3 && !ended, `#96 SSE drain 后恢复正常写入（writes=${writes}, ended=${ended}）`);
+  allowWrite = false;
+  listeners96[0]({ id: 'bp4', kind: 'done' }); // writes=4, 进入背压
+  listeners96[0]({ id: 'bp5', kind: 'done' }); // dropped=1
+  listeners96[0]({ id: 'bp6', kind: 'done' }); // dropped=2
+  listeners96[0]({ id: 'bp7', kind: 'done' }); // dropped=3 → 断开
+  assert(writes === 4 && ended === true, `#96 SSE 持续背压达到上限后自动断开慢连接（writes=${writes}, ended=${ended}）`);
+  dispose96();
 }
 
 console.log(failed === 0

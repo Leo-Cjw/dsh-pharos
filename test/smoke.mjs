@@ -3622,6 +3622,156 @@ if (!m1Ready) {
         void navBefore;
         ui83.teardown();
       }
+
+      // ---- #86, #97, #98: 设置页 h3 语义标题、收件箱 >20 展示/分页/日期/本地化 kind/跳转/单条已读 ----
+      {
+        const dc97 = internals.defaultConfig();
+        const findAll97 = (root, pred, acc = []) => {
+          if (!root || typeof root !== 'object') return acc;
+          if (Array.isArray(root)) { root.forEach((c) => findAll97(c, pred, acc)); return acc; }
+          if (pred(root)) acc.push(root);
+          if (root.children !== undefined) findAll97(root.children, pred, acc);
+          else if (root.props && root.props.children !== undefined) findAll97(root.props.children, pred, acc);
+          return acc;
+        };
+        const collectText97 = (root) => {
+          const out = [];
+          const w = (n) => {
+            if (n === null || n === undefined || typeof n === 'boolean') return;
+            if (typeof n === 'string' || typeof n === 'number') { out.push(String(n)); return; }
+            if (Array.isArray(n)) { n.forEach(w); return; }
+            if (typeof n === 'object') {
+              if (n.children !== undefined) w(n.children);
+              else if (n.props && n.props.children !== undefined) w(n.props.children);
+            }
+          };
+          w(root);
+          return out.join(' ');
+        };
+        const manyItems = Array.from({ length: 25 }, (_, i) => ({
+          id: `it-${i + 1}`,
+          kind: i === 0 ? 'watchdog' : 'done',
+          sessionId: `SID-${i + 1}`,
+          sessionTitle: `Task ${i + 1}`,
+          note: `note ${i + 1}`,
+          ts: Date.UTC(2026, 11, 25, 10, i, 0),
+          read: i > 0,
+        }));
+        let idx97 = 0;
+        const ov97 = {
+          0: { ...dc97, language: 'en' },
+          1: [],
+          2: 'ok',
+          14: manyItems,
+          15: 1,
+          20: 'ok',
+          21: false,
+          22: 30,
+          23: true,
+        };
+        reactMock.useState = (init) => {
+          const i = idx97++;
+          const val = Object.prototype.hasOwnProperty.call(ov97, i)
+            ? ov97[i]
+            : (typeof init === 'function' ? init() : init);
+          return [val, () => {}];
+        };
+        const tree97 = internals.PharosSettingsView();
+        const bHeadings = findAll97(tree97, (n) => n.type === 'b' && n.props && n.props.className === 'pharos-h');
+        const h3Headings = findAll97(tree97, (n) => n.type === 'h3' && n.props && n.props.className === 'pharos-h');
+        m1a(bHeadings.length === 0 && h3Headings.length >= 10,
+          `#97 设置页分区标题改用 <h3> 且无 <b className="pharos-h">（b=${bHeadings.length}, h3=${h3Headings.length}）`);
+
+        const inboxItemNodes = findAll97(tree97, (n) => n.props && Object.prototype.hasOwnProperty.call(n.props, 'data-pharos-inbox-item'));
+        const moreBtn = findAll97(tree97, (n) => n.props && Object.prototype.hasOwnProperty.call(n.props, 'data-pharos-inbox-more'));
+        const readOneBtn = findAll97(tree97, (n) => n.props && n.props['data-pharos-inbox-read'] === 'it-1');
+        const openBtns = findAll97(tree97, (n) => n.props && n.props['data-pharos-inbox-open'] === 'SID-1');
+        const inboxTxt97 = collectText97(findAll97(tree97, (n) => n.props && n.props['data-pharos-section'] === 'inbox')[0]);
+        m1a(inboxItemNodes.length === 25, `#86 收件箱不再截断为 20 条（实得 ${inboxItemNodes.length}）`);
+        m1a(inboxTxt97.includes('Showing 25 of 30') && moreBtn.length === 1,
+          `#86 收件箱展示总条数并提供 Load more 按钮（hasMore=${moreBtn.length}）`);
+        m1a(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(inboxTxt97),
+          '#98 收件箱条目显示完整日期与时间');
+        m1a(inboxTxt97.includes('[Watchdog]') && inboxTxt97.includes('[Done]') && !inboxTxt97.includes('[watchdog]'),
+          `#98 收件箱条目本地化 kind 标签（${inboxTxt97.slice(0, 120)}）`);
+        m1a(readOneBtn.length === 1 && openBtns.length === 1,
+          `#98 未读条目含单条标已读按钮与可跳转会话按钮（read=${readOneBtn.length}, open=${openBtns.length}）`);
+
+        // 点击跳转按钮调用 configApi.openSession
+        const openedCalls98 = [];
+        const sb98 = viewSandbox.module.exports.mountSettingsSection(
+          { get: () => undefined },
+          { configApi: { openSession: (id) => openedCalls98.push(id), config: () => ({ language: 'en' }), debug: () => ({}) } },
+        );
+        openBtns[0]?.props?.onClick?.();
+        sb98?.();
+        m1a(openedCalls98.length === 1 && openedCalls98[0] === 'SID-1',
+          `#98 点击收件箱条目调用 openSession('SID-1')（实得 ${JSON.stringify(openedCalls98)}）`);
+      }
+
+      // ---- #97 (client): apply() 启动时不自动调用 Notification.requestPermission() ----
+      {
+        let reqPermCalls = 0;
+        const r97 = m1Reload({ bag: { pageFocus: false, notifPerm: 'default' } });
+        r97.context.Notification.requestPermission = () => { reqPermCalls += 1; return Promise.resolve('default'); };
+        const ui97 = m1Apply(r97);
+        await m1Wait(20);
+        m1a(reqPermCalls === 0, `#97 apply() 启动时不自动调用 Notification.requestPermission()（实得 ${reqPermCalls}）`);
+        ui97.teardown();
+      }
+
+      // ---- #96 (client): 集合容量上限 <= 500 + #98 pharos:inbox-update 实时事件 ----
+      {
+        const r96 = m1Reload({ bag: { pageFocus: false } });
+        const inboxEvents = [];
+        r96.context.document.addEventListener('pharos:inbox-update', (ev) => inboxEvents.push(ev.detail));
+        const ui96 = m1Apply(r96, { extraRows: {} });
+        const es96 = r96.ES.instances.at(-1);
+        const ids550 = Array.from({ length: 550 }, (_, i) => `SUB-${i}`);
+        es96.dispatch({ kind: 'agents', silent: true, sessionId: 'agents', subagentSessionIds: ids550 }, 'pharos');
+        for (let i = 0; i < 520; i++) {
+          es96.dispatch(m1Frame('done', `D96-${i}`, `d${i}`), 'pharos');
+        }
+        const dbg96 = r96.context.window.__dshPharos.debug();
+        m1a(dbg96.collectionSizes.childAgentIds <= 500 && dbg96.collectionSizes.lastDoneAt <= 500,
+          `#96 浏览器端 childAgentIds/lastDoneAt 容量受限 <= 500（实得 ${JSON.stringify(dbg96.collectionSizes)}）`);
+        m1a(inboxEvents.length >= 1, `#98 收到非静默 SSE 帧时分发 pharos:inbox-update 事件（count=${inboxEvents.length}）`);
+        ui96.teardown();
+      }
+
+      // ---- #87 (client): hostNotify 开启且标签页隐藏时浏览器通知让位，可见时发 presence 心跳 ----
+      {
+        const presenceCalls = [];
+        const r87 = m1Reload({
+          bag: { pageFocus: false, notifPerm: 'granted' },
+          userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)',
+          fetch: async (url, init) => {
+            if (String(url).includes('/pharos/api/config')) {
+              return { ok: true, status: 200, json: async () => ({ enabled: true, toast: true, hostNotify: true, hostNotifySupported: true, doneNotifyMode: 'always' }) };
+            }
+            if (String(url).includes('/pharos/api/presence')) {
+              presenceCalls.push(JSON.parse(String(init?.body || '{}')));
+              return { ok: true, status: 200, json: async () => ({ ok: true, active: true }) };
+            }
+            return { ok: true, status: 200, json: async () => ({}) };
+          },
+        });
+        r87.bag.visibilityState = 'hidden';
+        const ui87 = m1Apply(r87, { extraRows: { S87: { id: 'S87', displayTitle: 'Yield' } } });
+        await m1Wait(30);
+        const es87 = r87.ES.instances.at(-1);
+        const beforeNotif = r87.bag.notifications.length;
+        es87.dispatch(m1Frame('error', 'S87', 'boom'), 'pharos');
+        m1a(r87.bag.notifications.length === beforeNotif,
+          `#87 macOS/Linux 开启 hostNotify 且隐藏标签页时跳过浏览器弹窗（before=${beforeNotif}, after=${r87.bag.notifications.length}）`);
+        m1a(presenceCalls.length >= 1 && presenceCalls[0].visible === false,
+          `#87 隐藏标签页上报 visible=false presence 心跳（calls=${JSON.stringify(presenceCalls)}）`);
+        r87.bag.visibilityState = 'visible';
+        es87.dispatch(m1Frame('error', 'S87B', 'boom2'), 'pharos');
+        m1a(r87.bag.notifications.length === beforeNotif + 1,
+          '#87 标签页可见时正常弹出浏览器通知');
+        ui87.teardown();
+      }
     }
   }
 }
