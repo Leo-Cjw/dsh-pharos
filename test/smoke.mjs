@@ -4175,6 +4175,8 @@ if (!m1Ready) {
           m1a(orphanRule.enabled === false && orphanRule.webhookIds.length === 0,
             '#109 点击「Remove missing」清理孤儿 ID 并停用规则');
         } finally {
+          if (state109[24]?.timer) { clearTimeout(state109[24].timer); state109[24].timer = null; }
+          if (state109[24]) state109[24].unmounted = true;
           reactMock.useState = origUseState109;
         }
       }
@@ -4470,7 +4472,418 @@ if (!m1Ready) {
             && rule2.enabled === false && rule2.webhookIds.length === 0,
           'PR#121-#109 StrictMode 双次调用 updater 幂等停用规则并清空 webhookIds');
         } finally {
+          if (state121R[24]?.timer) { clearTimeout(state121R[24].timer); state121R[24].timer = null; }
+          if (state121R[24]) state121R[24].unmounted = true;
           reactMock.useState = origUseState121R;
+        }
+      }
+
+      // ---- Round 4 P1 回归：#122 / #124 / #125 / #126 / #127 / #128 / #129 / #130 / #131 ----
+      {
+        const dcR4 = internals.defaultConfig();
+
+        // #122: 「撤销重置」<800ms 取消待发重置 PUT；>800ms 调 POST /config/undo-reset 恢复服务端快照
+        {
+          const origUseStateR4 = reactMock.useState;
+          const origFetchR4 = viewSandbox.fetch;
+          const origConfirmR4 = viewSandbox.confirm;
+          const origStorageR4 = viewSandbox.localStorage;
+          const memR4 = new Map();
+          const reqsR4 = [];
+          const stateR4 = {
+            0: { ...dcR4, language: 'en', apiToken: '***' },
+            1: [{ _key: 'k-r4', id: 'w-r4', name: 'Slack', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '***', _secretDirty: false, events: [], enabled: true, template: 't' }],
+            2: 'ok',
+          };
+          let sIdxR4 = 0;
+          viewSandbox.confirm = () => true;
+          viewSandbox.localStorage = {
+            getItem: (k) => (memR4.has(k) ? memR4.get(k) : null),
+            setItem: (k, v) => { memR4.set(k, String(v)); },
+          };
+          viewSandbox.fetch = (url, init) => {
+            const u = String(url);
+            const method = init?.method || 'GET';
+            const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+            reqsR4.push({ url: u, method, body });
+            if (u.includes('/pharos/api/config/undo-reset') && method === 'POST') {
+              return Promise.resolve({
+                ok: true, status: 200,
+                json: async () => ({
+                  ...dcR4, language: 'en', apiToken: '***',
+                  webhooks: [{ id: 'w-r4', name: 'Slack', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '***', events: [], enabled: true, template: 't' }],
+                }),
+              });
+            }
+            if (u.includes('/pharos/api/config') && method === 'PUT') {
+              return Promise.resolve({ ok: true, status: 200, json: async () => ({ ...dcR4, language: 'en', apiToken: '', webhooks: [] }) });
+            }
+            return Promise.resolve({ ok: true, status: 200, json: async () => ({ failures: [] }) });
+          };
+          reactMock.useState = (init) => {
+            const i = sIdxR4++;
+            if (!(i in stateR4)) stateR4[i] = typeof init === 'function' ? init() : init;
+            return [stateR4[i], (v) => { stateR4[i] = typeof v === 'function' ? v(stateR4[i]) : v; }];
+          };
+          const renderR4 = () => { sIdxR4 = 0; return internals.PharosSettingsView(); };
+          try {
+            // (a) <800ms 撤销：取消 pending reset，不发破坏性 PUT
+            let tree = renderR4();
+            const resetBtn1 = findNodes(tree, (n) => n.type === 'button' && n.children?.join?.('') === 'Reset defaults')[0];
+            resetBtn1.props.onClick();
+            tree = renderR4();
+            const undoBtn1 = findNodes(tree, (n) => n.props && 'data-pharos-undo-reset' in n.props)[0];
+            undoBtn1.props.onClick();
+            await m1Wait(900);
+            m1a(reqsR4.filter((x) => x.url.includes('/pharos/api/config')).length === 0
+              && stateR4[0].apiToken === '***' && stateR4[1].length === 1,
+            `#122 800ms 内撤销重置取消待发 PUT 并恢复本地快照（reqs=${JSON.stringify(reqsR4.map((x) => x.method + ' ' + x.url))}, tok=${JSON.stringify(stateR4[0].apiToken)}, wh=${stateR4[1].length}）`);
+
+            // (b) >800ms 撤销：reset PUT 带 recordResetUndo:true，撤销调 POST /config/undo-reset 恢复密钥
+            reqsR4.length = 0;
+            tree = renderR4();
+            const resetBtn2 = findNodes(tree, (n) => n.type === 'button' && n.children?.join?.('') === 'Reset defaults')[0];
+            resetBtn2.props.onClick();
+            await m1Wait(900);
+            const resetPut = reqsR4.find((x) => x.url.includes('/pharos/api/config') && x.method === 'PUT');
+            m1a(resetPut?.body?.recordResetUndo === true, '#122 重置自动保存 PUT 携带 recordResetUndo:true');
+            tree = renderR4();
+            const undoBtn2 = findNodes(tree, (n) => n.props && 'data-pharos-undo-reset' in n.props)[0];
+            undoBtn2.props.onClick();
+            await m1Wait(50);
+            m1a(reqsR4.some((x) => x.url.includes('/pharos/api/config/undo-reset') && x.method === 'POST')
+              && stateR4[0].apiToken === '***' && stateR4[1][0]?.secret === '***',
+            '#122 超过 800ms 后撤销重置调用 POST /config/undo-reset 并恢复打码密钥视图');
+          } finally {
+            if (stateR4[24]?.timer) { clearTimeout(stateR4[24].timer); stateR4[24].timer = null; }
+            if (stateR4[24]) stateR4[24].unmounted = true;
+            reactMock.useState = origUseStateR4;
+            viewSandbox.fetch = origFetchR4;
+            viewSandbox.confirm = origConfirmR4;
+            viewSandbox.localStorage = origStorageR4;
+          }
+        }
+
+        // #124: Windows 原生通知对空 sessionId 传占位符 "non-navigable"、钳制长度、激活不跳转
+        {
+          const nativePosts124 = [];
+          const r124 = m1Reload({
+            userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Electron/33.0',
+            fetch: async (url, init) => {
+              const u = String(url);
+              if (u.includes('/pharos/api/config')) {
+                return { ok: true, status: 200, json: async () => ({ enabled: true, toast: true, desktopNativeNotifications: true, autoFocus: true }) };
+              }
+              if (u.includes('/pharos/api/native-notifications') && init?.method === 'POST') {
+                const body = JSON.parse(String(init.body || '{}'));
+                nativePosts124.push(body);
+                return { ok: true, status: 200, json: async () => ({ requested: true, id: 'nat-124' }) };
+              }
+              return { ok: true, status: 200, json: async () => ({}) };
+            },
+          });
+          global.EventSource.instances.length = 0;
+          const ui124 = m1Apply(r124, { extraRows: {} });
+          await m1Wait(30);
+          const es124 = r124.ES.instances.at(-1);
+          es124.dispatch(m1Frame('remote', '', 'B'.repeat(9000), { sessionTitle: 'T'.repeat(400), dedupeKey: 'dk-124' }), 'pharos');
+          await m1Wait(40);
+          const sent124 = nativePosts124[0];
+          m1a(Boolean(sent124)
+            && sent124.sessionId === 'non-navigable'
+            && sent124.title.length <= 256
+            && sent124.body.length <= 8192,
+          `#124 Windows 原生通知空 sessionId 使用占位符并钳制 title/body 长度（got=${JSON.stringify({ sid: sent124?.sessionId, tLen: sent124?.title?.length, bLen: sent124?.body?.length })}）`);
+          es124.dispatch(JSON.stringify({
+            clientId: sent124.clientId, key: sent124.key, sessionId: sent124.sessionId,
+            action: 'activated', autoFocus: false,
+          }), 'native-notification');
+          await m1Wait(20);
+          m1a(r124.bag.opened.length === 0, '#124 点击 non-navigable 原生通知不调用 openSession');
+          ui124.teardown();
+        }
+
+        // #125: language() 对空 <html lang=""> 使用 || 回退到 navigator.language
+        {
+          localStorage.removeItem('dshPharos.config');
+          const rZh = m1Reload({ lang: '', bag: { pageFocus: false } });
+          rZh.context.navigator.language = 'zh-CN';
+          global.EventSource.instances.length = 0;
+          const uiZh = m1Apply(rZh, { extraRows: { L125: { id: 'L125', displayTitle: '语言测试' } } });
+          rZh.context.window.__dshPharos.setConfig({ language: 'auto', doneNotifyMode: 'always' });
+          rZh.ES.instances.at(-1).dispatch(m1Frame('done', 'L125', ''), 'pharos');
+          await m1Wait(20);
+          const zhTitle = rZh.bag.notifications.at(-1)?.title;
+          uiZh.teardown();
+
+          localStorage.removeItem('dshPharos.config');
+          const rEn = m1Reload({ lang: '', bag: { pageFocus: false } });
+          rEn.context.navigator.language = 'en-US';
+          global.EventSource.instances.length = 0;
+          const uiEn = m1Apply(rEn, { extraRows: { L125: { id: 'L125', displayTitle: 'Lang test' } } });
+          rEn.context.window.__dshPharos.setConfig({ language: 'auto', doneNotifyMode: 'always' });
+          rEn.ES.instances.at(-1).dispatch(m1Frame('done', 'L125', ''), 'pharos');
+          await m1Wait(20);
+          const enTitle = rEn.bag.notifications.at(-1)?.title;
+          uiEn.teardown();
+
+          m1a(zhTitle === '任务已完成' && enTitle === 'Task done',
+            `#125 language=auto 且 <html lang=""> 时按 navigator.language 选择语言（zh=${zhTitle}, en=${enTitle}）`);
+        }
+
+        // #126: tokenMode="set" 不自动关框；secret/token 聚焦期间停顿 >800ms 不落盘不清空；Clear 按钮清空密钥
+        {
+          const origUseState126 = reactMock.useState;
+          const origFetch126 = viewSandbox.fetch;
+          const origStorage126 = viewSandbox.localStorage;
+          const mem126 = new Map();
+          const puts126 = [];
+          const state126 = {
+            0: { ...dcR4, language: 'en', apiToken: '***' },
+            1: [{ _key: 'k-126', id: 'w-126', name: 'WH', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '***', _secretDirty: false, events: [], enabled: true, template: 't' }],
+            2: 'ok',
+          };
+          let sIdx126 = 0;
+          viewSandbox.localStorage = {
+            getItem: (k) => (mem126.has(k) ? mem126.get(k) : null),
+            setItem: (k, v) => { mem126.set(k, String(v)); },
+          };
+          viewSandbox.fetch = (url, init) => {
+            const u = String(url);
+            if (init?.method === 'PUT' && u.includes('/pharos/api/config')) {
+              const body = JSON.parse(String(init.body || '{}'));
+              puts126.push(body);
+              return Promise.resolve({
+                ok: true, status: 200,
+                json: async () => ({
+                  ...dcR4, language: 'en',
+                  apiToken: body.apiToken ? '***' : '',
+                  webhooks: (body.webhooks || []).map((w) => ({ ...w, secret: w.secret ? '***' : '' })),
+                }),
+              });
+            }
+            return Promise.resolve({ ok: true, status: 200, json: async () => ({ failures: [] }) });
+          };
+          reactMock.useState = (init) => {
+            const i = sIdx126++;
+            if (!(i in state126)) state126[i] = typeof init === 'function' ? init() : init;
+            return [state126[i], (v) => { state126[i] = typeof v === 'function' ? v(state126[i]) : v; }];
+          };
+          const render126 = () => { sIdx126 = 0; return internals.PharosSettingsView(); };
+          try {
+            let tree = render126();
+            const modeSel = findNodes(tree, (n) => n.props && n.props.id === 'pharos-token-mode')[0];
+            modeSel.props.onChange({ target: { value: 'set' } });
+            await m1Wait(900);
+            tree = render126();
+            m1a(puts126.length === 0 && state126[6] === 'set',
+              '#126 切换 tokenMode="set" 后 900ms 内不自动保存也不收起输入框');
+
+            // apiToken 聚焦停顿 >800ms 不落盘，blur 后一次保存完整值
+            let draftEl = findNodes(tree, (n) => n.props && n.props.id === 'pharos-token-draft')[0];
+            draftEl.props.onFocus();
+            draftEl.props.onChange({ target: { value: 'part-' } });
+            await m1Wait(900);
+            m1a(puts126.length === 0, '#126 token 输入框聚焦停顿 >800ms 不提前保存半截值');
+            draftEl.props.onChange({ target: { value: 'part-full' } });
+            render126();
+            draftEl.props.onBlur();
+            await m1Wait(900);
+            m1a(puts126.length === 1 && puts126[0].apiToken === 'part-full',
+              `#126 token 输入框 blur 后保存完整值（got=${JSON.stringify(puts126.map((p) => p.apiToken))}）`);
+
+            // Webhook secret 聚焦停顿 >800ms 不落盘，blur 后保存完整值
+            puts126.length = 0;
+            tree = render126();
+            const secEl = findNodes(tree, (n) => n.props && n.props.id === 'pharos-wh-secret-k-126')[0];
+            secEl.props.onFocus();
+            secEl.props.onChange({ target: { value: 'sec-1' } });
+            await m1Wait(900);
+            m1a(puts126.length === 0, '#126 webhook secret 聚焦停顿 >800ms 不提前保存半截值');
+            secEl.props.onChange({ target: { value: 'sec-1-2' } });
+            render126();
+            secEl.props.onBlur();
+            await m1Wait(900);
+            m1a(puts126.length === 1 && puts126[0].webhooks[0]?.secret === 'sec-1-2',
+              '#126 webhook secret blur 后保存完整值');
+
+            // 显式「清除」按钮
+            puts126.length = 0;
+            tree = render126();
+            const clearBtn = findNodes(tree, (n) => n.props && n.props['data-pharos-clear-secret'] === 'k-126')[0];
+            m1a(Boolean(clearBtn), '#126 已保存 webhook secret 显示显式清除按钮');
+            clearBtn.props.onClick();
+            render126();
+            await m1Wait(900);
+            m1a(puts126.length === 1 && puts126[0].webhooks[0]?.secret === '',
+              '#126 点击清除按钮发送空 secret 清空已存密钥');
+          } finally {
+            if (state126[24]?.timer) { clearTimeout(state126[24].timer); state126[24].timer = null; }
+            if (state126[24]) state126[24].unmounted = true;
+            reactMock.useState = origUseState126;
+            viewSandbox.fetch = origFetch126;
+            viewSandbox.localStorage = origStorage126;
+          }
+        }
+
+        // #127: 跨标签去重覆盖 SSE→ui-unread、ui-unread↔ui-unread、ui-pending↔ui-pending（且保留被抑制标签不占 key）
+        {
+          const makeShared = () => {
+            const m = new Map();
+            return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => { m.set(k, String(v)); }, removeItem: (k) => { m.delete(k); } };
+          };
+          // (a) SSE done 被 cross-tab 拦截后，同标签随后的 ui-unread 也不再双弹
+          const stA = makeShared();
+          const rA = m1Reload({ bag: { pageFocus: false } });
+          const rB = m1Reload({ bag: { pageFocus: false } });
+          rA.context.window.localStorage = stA;
+          rB.context.window.localStorage = stA;
+          global.EventSource.instances.length = 0;
+          const uiA = m1Apply(rA, { extraRows: { X127: { id: 'X127', displayTitle: 'X127' } } });
+          const esA = rA.ES.instances.at(-1);
+          const uiB = m1Apply(rB, { extraRows: { X127: { id: 'X127', displayTitle: 'X127' } } });
+          const esB = rB.ES.instances.at(-1);
+          uiB.status.set('X127', { running: true, completionUnread: false }); uiB.tick();
+          const fDone = m1Frame('done', 'X127', '完成', { dedupeKey: 'xt-127-sse' });
+          esA.dispatch(fDone, 'pharos');
+          esB.dispatch(fDone, 'pharos');
+          uiB.status.set('X127', { running: false, completionUnread: true }); uiB.tick();
+          await m1Wait(30);
+          m1a(rA.bag.notifications.length + rB.bag.notifications.length === 1,
+            `#127 SSE done + 标签2随后的 ui-unread 跨标签共只弹 1 条（A=${rA.bag.notifications.length}, B=${rB.bag.notifications.length}）`);
+          uiA.teardown(); uiB.teardown();
+
+          // (b) 纯 ui-unread 双标签去重
+          const stU = makeShared();
+          const rU1 = m1Reload({ bag: { pageFocus: false } });
+          const rU2 = m1Reload({ bag: { pageFocus: false } });
+          rU1.context.window.localStorage = stU;
+          rU2.context.window.localStorage = stU;
+          global.EventSource.instances.length = 0;
+          const uiU1 = m1Apply(rU1, { extraRows: { U127: { id: 'U127', displayTitle: 'U127' } } });
+          const uiU2 = m1Apply(rU2, { extraRows: { U127: { id: 'U127', displayTitle: 'U127' } } });
+          uiU1.status.set('U127', { running: true, completionUnread: false }); uiU1.tick();
+          uiU2.status.set('U127', { running: true, completionUnread: false }); uiU2.tick();
+          uiU1.status.set('U127', { running: false, completionUnread: true }); uiU1.tick();
+          uiU2.status.set('U127', { running: false, completionUnread: true }); uiU2.tick();
+          await m1Wait(20);
+          m1a(rU1.bag.notifications.length + rU2.bag.notifications.length === 1,
+            '#127 纯 ui-unread 双标签跨标签只弹 1 条');
+          uiU1.teardown(); uiU2.teardown();
+
+          // (c) ui-pending (notifyAttention) 跨标签去重 + 被抑制前台标签不抢占 key
+          const stP = makeShared();
+          const rP1 = m1Reload({ bag: { pageFocus: true } });
+          const rP2 = m1Reload({ bag: { pageFocus: false } });
+          const rP3 = m1Reload({ bag: { pageFocus: false } });
+          rP1.context.window.localStorage = stP;
+          rP2.context.window.localStorage = stP;
+          rP3.context.window.localStorage = stP;
+          global.EventSource.instances.length = 0;
+          const uiP1 = m1Apply(rP1, { extraRows: { P127: { id: 'P127', displayTitle: 'P127' } } });
+          const uiP2 = m1Apply(rP2, { extraRows: { P127: { id: 'P127', displayTitle: 'P127' } } });
+          const uiP3 = m1Apply(rP3, { extraRows: { P127: { id: 'P127', displayTitle: 'P127' } } });
+          rP1.context.window.__dshPharos.setConfig({ attentionHiddenOnly: true });
+          const pInt = { kind: 'approval', key: 'k-127-pending', toolName: 'bash' };
+          uiP1.status.set('P127', { running: true, pendingInteraction: pInt }); uiP1.tick();
+          uiP2.status.set('P127', { running: true, pendingInteraction: pInt }); uiP2.tick();
+          uiP3.status.set('P127', { running: true, pendingInteraction: pInt }); uiP3.tick();
+          await m1Wait(20);
+          m1a(rP1.bag.notifications.length === 0 && rP2.bag.notifications.length === 1 && rP3.bag.notifications.length === 0,
+            `#127 ui-pending 跨标签去重且被抑制前台标签不占 key（P1=${rP1.bag.notifications.length}, P2=${rP2.bag.notifications.length}, P3=${rP3.bag.notifications.length}）`);
+          uiP1.teardown(); uiP2.teardown(); uiP3.teardown();
+        }
+
+        // #128: 客户端 localStorage 加载旧配置 { skipSubagents: false, doneHiddenOnly: false } 迁移
+        {
+          const st128 = new Map([['dshPharos.config', JSON.stringify({ skipSubagents: false, doneHiddenOnly: false })]]);
+          const r128 = m1Reload();
+          r128.context.window.localStorage = { getItem: (k) => (st128.has(k) ? st128.get(k) : null), setItem: (k, v) => { st128.set(k, String(v)); }, removeItem: (k) => { st128.delete(k); } };
+          const ui128 = m1Apply(r128, { extraRows: {} });
+          const cfg128 = r128.context.window.__dshPharos.config();
+          m1a(cfg128.subagentFilterMode === 'none' && cfg128.skipSubagents === false
+            && cfg128.doneNotifyMode === 'always' && cfg128.doneHiddenOnly === false,
+          `#128 客户端 loadConfig 迁移旧版布尔开关（got=${JSON.stringify({ sub: cfg128.subagentFilterMode, done: cfg128.doneNotifyMode })}）`);
+          ui128.teardown();
+        }
+
+        // #129: teardown 置 sseState="closed" 且重启用重置 track.baseline 不误报旧回合完成
+        {
+          const r129 = m1Reload({ bag: { pageFocus: false } });
+          global.EventSource.instances.length = 0;
+          const rows129 = {
+            R129: { id: 'R129', displayTitle: 'R129' },
+            R129P: { id: 'R129P', displayTitle: 'R129P' },
+          };
+          const status129 = new Map([['R129', { running: true, completionUnread: false, pendingInteraction: null }]]);
+          const subs129 = new Set();
+          const sessions129 = {
+            list: { getSnapshot: () => ({ byId: rows129, ids: Object.keys(rows129), phase: 'ready' }) },
+            binding: () => undefined,
+            retain: () => {},
+          };
+          const uiSession129 = {
+            current: { value: { get key() { return 'A'; } } },
+            sessionStatus: { getSnapshot: () => status129, subscribe: (fn) => { subs129.add(fn); return () => subs129.delete(fn); } },
+          };
+          const disposers129 = [];
+          const svc129 = {
+            sessions: sessions129,
+            uiSession: uiSession129,
+            workspaces: { list: { getSnapshot: () => ({ archivedSessionIds: [], phase: 'ready', state: 'ready' }) } },
+          };
+          const ctx129 = {
+            get: (s) => svc129[s],
+            sessions: sessions129,
+            uiSession: uiSession129,
+            effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers129.push(d); },
+          };
+          r129.bundle.apply(ctx129);
+          const es129a = r129.ES.instances.at(-1);
+          es129a.onopen?.();
+          disposers129.pop()?.();
+          m1a(r129.context.window.__dshPharos.debug().sse === 'closed',
+            `#129 teardown 后 debug().sse === "closed"（got=${r129.context.window.__dshPharos.debug().sse}）`);
+          // 模拟禁用期间旧回合已结束，另有一条仍挂起的审批
+          status129.set('R129', { running: false, completionUnread: true, pendingInteraction: null });
+          status129.set('R129P', { running: true, completionUnread: false, pendingInteraction: { kind: 'approval', key: 'k-129-still' } });
+          r129.bundle.apply(ctx129);
+          await m1Wait(20);
+          m1a(r129.bag.notifications.filter((n) => n.title === '任务已完成').length === 0,
+            '#129 重启用时重置 track.baseline 不误报禁用期已结束会话');
+          m1a(r129.bag.notifications.filter((n) => n.title === '需要你操作').length === 1,
+            '#129 重启用后对仍挂起的交互正常提醒');
+          disposers129.pop()?.();
+        }
+
+        // #130: volume=0 不创建 AudioContext；异常时关闭已创建的 AudioContext
+        {
+          let closed130 = 0;
+          const r130 = m1Reload({ bag: { pageFocus: false } });
+          const ui130 = m1Apply(r130, { extraRows: {} });
+          r130.context.window.__dshPharos.setConfig({ sound: true, volume: 0, doneNotifyMode: 'always' });
+          r130.context.window.__dshPharos.test('done');
+          m1a(r130.bag.audioCtx === 0, `#130 volume=0 时不创建 AudioContext（got=${r130.bag.audioCtx}）`);
+          r130.context.window.AudioContext = class ThrowAudioCtx {
+            constructor() { r130.bag.audioCtx += 1; this.state = 'running'; this.currentTime = 0; }
+            createOscillator() { throw new Error('boom'); }
+            close() { closed130 += 1; return Promise.resolve(); }
+          };
+          r130.context.window.__dshPharos.setConfig({ sound: true, volume: 0.5 });
+          r130.context.window.__dshPharos.test('done');
+          m1a(closed130 === 1, `#130 playChime 抛错时安全关闭 AudioContext（closed=${closed130}）`);
+          ui130.teardown();
+        }
+
+        // #131: package.json prepublishOnly 直调 node 测试文件，不依赖 npm
+        {
+          const pkg131 = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+          const pp = String(pkg131.scripts?.prepublishOnly || '');
+          m1a(!/\bnpm\b/.test(pp)
+            && pp.includes('node test/smoke.mjs')
+            && pp.includes('node test/host.test.mjs')
+            && pp.includes('node test/windows-notifications.test.mjs'),
+          `#131 prepublishOnly 直调 node 测试不依赖 npm（got=${pp}）`);
         }
       }
     }
