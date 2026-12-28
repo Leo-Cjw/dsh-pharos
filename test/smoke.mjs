@@ -4554,6 +4554,67 @@ if (!m1Ready) {
             m1a(reqsR4.some((x) => x.url.includes('/pharos/api/config/undo-reset') && x.method === 'POST')
               && stateR4[0].apiToken === '***' && stateR4[1][0]?.secret === '***',
             '#122 超过 800ms 后撤销重置调用 POST /config/undo-reset 并恢复打码密钥视图');
+            let undoStatusR4 = 200;
+            const origFetchFnR4 = viewSandbox.fetch;
+            viewSandbox.fetch = (url, init) => {
+              const u = String(url);
+              const method = init?.method || 'GET';
+              if (u.includes('/pharos/api/config/undo-reset') && method === 'POST' && undoStatusR4 !== 200) {
+                reqsR4.push({ url: u, method });
+                return Promise.resolve({
+                  ok: false, status: undoStatusR4, statusText: undoStatusR4 === 409 ? 'Conflict' : 'Service Unavailable',
+                  json: async () => ({ error: undoStatusR4 === 409 ? 'no reset undo snapshot available' : 'config store is disposed' }),
+                });
+              }
+              if (u.includes('/pharos/api/config') && method === 'GET') {
+                reqsR4.push({ url: u, method });
+                return Promise.resolve({ ok: true, status: 200, json: async () => ({ ...dcR4, language: 'en', apiToken: '', webhooks: [] }) });
+              }
+              return origFetchFnR4(url, init);
+            };
+
+            // (c) PR#132-#1: POST /config/undo-reset 返回 409 → 不发 PUT、清除 resetUndo、重新 GET /config、报 expired 错误
+            undoStatusR4 = 409;
+            reqsR4.length = 0;
+            stateR4[0] = { ...dcR4, language: 'en', apiToken: '' };
+            stateR4[1] = [];
+            stateR4[9] = { cfg: { ...dcR4, language: 'en', apiToken: '***' }, webhooks: [{ _key: 'k-r4', id: 'w-r4', secret: '***' }] };
+            stateR4[24].pendingResetUndo = false;
+            stateR4[24].dirty = false;
+            tree = renderR4();
+            const undoBtn409 = findNodes(tree, (n) => n.props && 'data-pharos-undo-reset' in n.props)[0];
+            undoBtn409.props.onClick();
+            await m1Wait(80);
+            m1a(reqsR4.filter((x) => x.url.includes('/pharos/api/config') && x.method === 'PUT').length === 0
+              && reqsR4.some((x) => x.url.includes('/pharos/api/config') && x.method === 'GET')
+              && stateR4[9] === null
+              && stateR4[3]?.key === 'noticeUndoResetExpired' && stateR4[3]?.kind === 'err',
+            `PR#132-#1 undo-reset 409 不回写打码快照、清除按钮并重新 GET /config（reqs=${JSON.stringify(reqsR4.map((x) => x.method + ' ' + x.url))}, notice=${JSON.stringify(stateR4[3])}）`);
+
+            // (d) PR#132-#1: POST /config/undo-reset 返回 503 → 不发 PUT、保留 resetUndo 便于重试、报 failed 错误
+            undoStatusR4 = 503;
+            reqsR4.length = 0;
+            stateR4[9] = { cfg: { ...dcR4, language: 'en', apiToken: '***' }, webhooks: [{ _key: 'k-r4', id: 'w-r4', secret: '***' }] };
+            tree = renderR4();
+            const undoBtn503 = findNodes(tree, (n) => n.props && 'data-pharos-undo-reset' in n.props)[0];
+            undoBtn503.props.onClick();
+            await m1Wait(80);
+            m1a(reqsR4.filter((x) => x.url.includes('/pharos/api/config') && x.method === 'PUT').length === 0
+              && stateR4[9] !== null
+              && stateR4[3]?.key === 'noticeUndoResetFailed' && stateR4[3]?.kind === 'err',
+            `PR#132-#1 undo-reset 503 不回写打码快照并保留按钮可重试（notice=${JSON.stringify(stateR4[3])}）`);
+
+            // (e) PR#132-#2: 重置后继续编辑配置 → 立即清除 resetUndo 按钮
+            undoStatusR4 = 200;
+            tree = renderR4();
+            const resetBtn3 = findNodes(tree, (n) => n.type === 'button' && n.children?.join?.('') === 'Reset defaults')[0];
+            resetBtn3.props.onClick();
+            tree = renderR4();
+            m1a(stateR4[9] !== null, 'PR#132-#2 重置后显示撤销按钮');
+            const volInput = findNodes(tree, (n) => n.props && n.props.id === 'pharos-volume')[0];
+            volInput.props.onChange({ target: { value: '0.3' } });
+            m1a(stateR4[9] === null && stateR4[24].pendingResetUndo === false,
+              'PR#132-#2 重置后继续编辑立即清除撤销按钮与 pendingResetUndo 标记');
           } finally {
             if (stateR4[24]?.timer) { clearTimeout(stateR4[24].timer); stateR4[24].timer = null; }
             if (stateR4[24]) stateR4[24].unmounted = true;

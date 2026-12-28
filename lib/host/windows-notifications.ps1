@@ -81,8 +81,9 @@ try {
       if(-not [PharosNotificationActivation]::StartListener()) { throw 'native COM activation listener unavailable' }
       $activationListening=$true
      }
-     $cleanTitle=[regex]::Replace($command.title,'[\x00-\x08\x0B\x0C\x0E-\x1F]','')
-     $cleanBody=[regex]::Replace($command.body,'[\x00-\x08\x0B\x0C\x0E-\x1F]','')
+     $xmlInvalid='[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]'
+     $cleanTitle=[regex]::Replace($command.title,$xmlInvalid,'')
+     $cleanBody=[regex]::Replace($command.body,$xmlInvalid,'')
      $title=[Security.SecurityElement]::Escape($cleanTitle)
      $body=[Security.SecurityElement]::Escape($cleanBody)
      $xml=[Windows.Data.Xml.Dom.XmlDocument]::new()

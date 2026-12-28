@@ -4918,6 +4918,14 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
     const undoAgain = await callApi(ctx, '/pharos/api/config/undo-reset', { method: 'POST' }).done;
     assert(undoAgain.state.status === 409, '#122 二次 undo-reset 返回 409（快照已消费）');
 
+    // PR#132 review #2: 重置后继续编辑再撤销，应返回 409 且不回滚后续修改
+    await putConfig(ctx, { enabled: true, apiToken: '', webhooks: [], recordResetUndo: true });
+    await putConfig(ctx, { sound: false });
+    const undoAfterEdit = await callApi(ctx, '/pharos/api/config/undo-reset', { method: 'POST' }).done;
+    assert(undoAfterEdit.state.status === 409, 'PR#132-#2 重置后再次编辑再点 undo-reset 返回 409');
+    const diskAfterEdit = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+    assert(diskAfterEdit.sound === false, 'PR#132-#2 undo-reset 被拒后未回滚重置后的 sound=false 修改');
+
     // 常规 PUT 传未知 webhook id 的 "***" 仍按 PR#34 R2 丢弃掩码（不回归）
     await putConfig(ctx, { webhooks: [{ id: 'w-unknown-122', channel: 'generic', url: 'https://x.invalid/u', secret: '***', enabled: true }] });
     const unknownDisk = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
