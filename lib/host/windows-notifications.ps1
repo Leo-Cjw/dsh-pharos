@@ -81,8 +81,11 @@ try {
       if(-not [PharosNotificationActivation]::StartListener()) { throw 'native COM activation listener unavailable' }
       $activationListening=$true
      }
-     $title=[Security.SecurityElement]::Escape($command.title)
-     $body=[Security.SecurityElement]::Escape($command.body)
+     $xmlInvalid='[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]'
+     $cleanTitle=[regex]::Replace($command.title,$xmlInvalid,'')
+     $cleanBody=[regex]::Replace($command.body,$xmlInvalid,'')
+     $title=[Security.SecurityElement]::Escape($cleanTitle)
+     $body=[Security.SecurityElement]::Escape($cleanBody)
      $xml=[Windows.Data.Xml.Dom.XmlDocument]::new()
      $xml.LoadXml('<toast scenario="reminder" activationType="foreground" launch="'+$command.activation+'"><visual><binding template="ToastGeneric"><text>'+ $title +'</text><text>'+ $body +'</text></binding></visual><actions><action activationType="system" arguments="dismiss" content="关闭"/></actions><audio silent="true"/></toast>')
      $toast=[Windows.UI.Notifications.ToastNotification]::new($xml)

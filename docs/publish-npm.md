@@ -43,7 +43,7 @@ npm 要求发布者启用双因素认证。在网页 头像 → Account → Two-
 ## 发布（本机流程）
 
 ```bash
-# 1. 确认版本三处一致（package.json / lib/settings-view.js 的 PKG_VERSION / CHANGELOG 顶部）
+# 1. 确认版本三处一致（package.json / lib/client.js 的 PKG_VERSION / CHANGELOG 顶部）
 # 2. 授权（不要把 token 写进仓库）
 export NPM_TOKEN=<你的 token>
 
@@ -51,7 +51,7 @@ export NPM_TOKEN=<你的 token>
 pnpm publish --access public
 ```
 
-`prepublishOnly` 会自动跑 `sync-settings-view` + 三个测试套件（smoke / host / Windows），
+`prepublishOnly` 会自动跑三个测试套件（smoke / host / Windows），
 **任一失败即中止发布**。
 
 ## 已知坑

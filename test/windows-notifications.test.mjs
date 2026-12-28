@@ -192,4 +192,18 @@ if(process.platform==='win32'){
 }else{
  console.log('windows-notifications: skipped win32-only native C#/PowerShell checks on '+process.platform);
 }
+// #124: Strip XML 1.0 illegal control chars, noncharacters (U+FFFE/U+FFFF), and lone surrogates while keeping valid emoji & \t/\r/\n.
+{
+ const t=transport(),b=createWindowsNotificationBroker({platform:'win32',launch:t.launch});
+ await b.show({...fixture,title:'err\u001b[31m\u0000\u0007\uFFFE\uFFFF\uD800x\uDC00 title\t1\uD83D\uDD14',body:'line1\u001b[0m\u0008\r\nline2\u000b\u000c\uD800!'});
+ const sent=t.commands.find(c=>c.op==='show');
+ assert.equal(sent.title,'err[31mx title\t1\uD83D\uDD14');
+ assert.equal(sent.body,'line1[0m\r\nline2!');
+ assert.equal(validNativeNotification({...fixture,sessionId:''}),false);
+ const ps1=readFileSync(new URL('../lib/host/windows-notifications.ps1',import.meta.url),'utf8');
+ assert.match(ps1,/\$xmlInvalid='\[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\uFFFE\\uFFFF\]\|\[\\uD800-\\uDBFF\]\(\?!\[\\uDC00-\\uDFFF\]\)\|\(\?<!\[\\uD800-\\uDBFF\]\)\[\\uDC00-\\uDFFF\]'/);
+ assert.match(ps1,/\[regex\]::Replace\(\$command\.title,\$xmlInvalid,''\)/);
+ assert.match(ps1,/\[regex\]::Replace\(\$command\.body,\$xmlInvalid,''\)/);
+ b.dispose();
+}
 console.log('windows-notifications: broker activation after timeout, capacity, failure, lifecycle, routes and native helper checks passed');
