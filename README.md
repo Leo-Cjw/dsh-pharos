@@ -64,7 +64,7 @@ v0.4 起：host 半在线时以服务端配置为准（`/pharos/api/config`，�
 - **Webhook 渠道管理**：增删多渠道（企微/飞书/钉钉加签 + Slack / Discord / Bark / ntfy / Telegram Bot + 通用透传），支持展示最近失败记录（`GET /pharos/api/webhooks/failures`）。
   - Slack Incoming Webhook 需粘贴 `hooks.slack.com/services/...` 地址（自动转义 `mrkdwn` 并支持可选 Bearer Token）；Discord 需粘贴 `discord.com/api/webhooks/...` 地址（自动中和 `@everyone`/`@here`、禁用 `allowed_mentions` 并截断至 ≤2000 字符）。
   - **SSRF 默认防护**：默认 `allowPrivateWebhookUrls: false`，会拦截回环/私网地址与解析到私网的域名，恒拦云元数据与 link-local 地址并禁用重定向；仅在你明确需要推送内网/本机自建服务（如内网 ntfy/Bark）时才开启 `allowPrivateWebhookUrls`，开启后仍恒拦云元数据与 link-local。
-- **通知收件箱与离开摘要**（v0.8.0）：host 内存保留最近 100 条非静默通知（**重启清空**），支持 `GET /pharos/api/inbox`、`POST /pharos/api/inbox/read`、`POST /pharos/api/inbox/digest`、`DELETE /pharos/api/inbox`。开启 `awayDigest` 后，安静时段结束会自动汇总未读抑制记录并推送摘要（若摘要被策略抑制则保留未读不误标已读）。
+- **通知收件箱与离开摘要**（v0.8.0；v0.9.0 起默认开启）：host 内存保留最近 100 条非静默通知（**重启清空**），支持 `GET /pharos/api/inbox`、`POST /pharos/api/inbox/read`、`POST /pharos/api/inbox/digest`、`DELETE /pharos/api/inbox`。开启 `awayDigest` 后，安静时段结束会自动汇总未读抑制记录并推送摘要（若摘要被策略抑制或真实送达失败则保留未读不误标已读）。
 - **`pharos_notify` Agent 主动通知工具**（v0.8.0，默认开启）：通过 `agentNotifyTool` 控制；启用时模型可主动调用 `pharos_notify({ message, title?, level? })` 向你发提醒，同会话 10 秒冷却（被策略抑制的调用不消耗冷却）。
 - **消息格式三档**（v0.6.2）：简洁（默认）/ 详细 / 自定义 —— 自定义档展开模板编辑区，可用 `{title}{note}{kind}{kindLabel}{summary}{duration}{tokens}{cache}{tps}{sessionId}{sessionTitle}{cwd}{branch}{workspace}{time}` 等变量自行排版。`generic` 通道默认剥离 `cwd`/`branch` 隐私字段（仅模板引用或 `includeLocation: true` 时保留）。模板里**每写一行就是消息里的一行**（渲染层会自动补钉钉要求的硬换行，无需写尾随空格）；旧版本的预设模板在打开设置页时会自动升级到当前写法。
   - **通用 Webhook 签名（Standard Webhooks v1.0.0）**：`generic` 通道配置了非空 `secret` 时，会自动附带 `webhook-id`（`frame.id`，跨重试不变）、`webhook-timestamp`（Unix 秒，每次重试更新）与 `webhook-signature`（`v1,<base64>`）。密钥支持 `whsec_<base64>`（去前缀后 Base64 解码）或普通 UTF-8 字符串；未配置 `secret` 时保持无签名原行为。生产接收端需校验 `webhook-timestamp` 时间窗（如 ±5 分钟）并用 `webhook-id` 做幂等去重，以防重放攻击。接收端验签示例（Node.js）：
@@ -107,7 +107,7 @@ Windows Electron 在本机 host 支持时使用隐藏的系统 Windows PowerShel
 > **改动自动保存**（v0.6.2）：设置页不再有底部「保存设置」按钮 —— 按钮在最底下，改完没滚到底就切走会以为没生效。现在**任何改动停止约 0.8 秒后自动落盘**（连续输入合并为一次写入），顶栏显示保存状态胶囊与失败重试入口。host 离线时写入本地偏好层。
 
 ```js
-window.__dshPharos.config()           // 查看当前配置（含来源 configSource: 'server'|'local'）
+window.__dshPharos.config()           // 查看当前配置（configSource 见 debug()）
 window.__dshPharos.setConfig({
   enabled: true,               // 主开关（关闭 = 全渠道静默，含 webhook）
   toast: true,                 // 系统通知
@@ -162,7 +162,7 @@ window.__dshPharos.debug()
 
 - **桌面端（推荐）**：打开 DSH → 插件市场（dshmarket）→ 安装/添加 → 粘贴 GitHub 仓库地址（`github:Leo-Cjw/dsh-pharos` 或完整 URL）→ 安装 → **重启 DeepSeek Harness**
 - **CLI（GitHub 源）**：`dsh plugin add github:Leo-Cjw/dsh-pharos`（具体语法以 `dsh plugin --help` 为准）
-- **npm（推荐）**：`dsh plugin add dsh-pharos` —— 已发布至 npm（[dsh-pharos](https://www.npmjs.com/package/dsh-pharos)），一条命令装好。npm 包为预构建产物，免 `allowBuilds` 授权，体积约 174 KB（README 截图不随包分发，仅在 GitHub 显示）。
+- **npm（推荐）**：`dsh plugin add dsh-pharos` —— 已发布至 npm（[dsh-pharos](https://www.npmjs.com/package/dsh-pharos)），一条命令装好。npm 包为预构建产物，免 `allowBuilds` 授权，体积约 163 KB（README 截图不随包分发，仅在 GitHub 显示）。
 - **插件市场搜索**：收录 PR 已提交至 [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin)（`data/plugins/Leo-Cjw__dsh-pharos.yml`），合并后即可在市场内直接搜到；在此之前请用上面三种方式安装。
 
 **本机开发安装**（改本地代码直接生效，无需发布）：
@@ -219,7 +219,7 @@ lib/client.js       # browser 半（全部逻辑 + 设置页视图，单文件�
   - 图标：根目录 `icon.svg`（灯塔）经 `package.json` 的 `icon` 字段供给**插件卡片 / 组合包详情页 / 组件行**；设置导航那一行因 `settings.section` 无 icon 字段，由 `installSettingsNavIcon()` 按标签文本认领并换节点。两处共用同一几何（16 网格描边，与宿主 `ui-primitives` 图标契约一致：1.3 描边 / round cap / `currentColor`），`test/smoke.mjs` 的 M1-I 段锁 `icon.svg` ↔ 内联常量一致。
 - **host 半**（`lib/index.js` + `lib/host/*`，Electron 启动的 Node host 子进程）：
   - 订阅 `session/event`（`turn/end` 的 `reason.kind` 主信号 → done/error/interrupted/limit，`agent/error` / `agent/turn-stopping` / `agent/request-error` / `jobs` 双轨兜底），构造 PharosEvent 帧。`agent/request-error` 是 waterfall：先放行 `next()` 让官方图片 offload / 重试 / 压缩处理，仅在未被自动恢复时才通知（#54）；`approval/request`、`user-questions/request` 产出 host 侧 `needs-you` 帧（识别 DSH 0.3.0 CUA 限时审批），`deepseek-account/*` 产出账号告警，`lib/host/watchdog.js` 产出 `watchdog` 告警。
-  - `ctx.webServer.register`（同源路由，无独立端口）：`GET /pharos/api/stream`（SSE，25s 心跳）/ `POST /pharos/api/trigger`（远程触发，loopback 围栏 + `x-pharos-token`）/ `GET|PUT /pharos/api/config`（掩码语义 `***`=保留、`""`=清除）/ `GET /pharos/api/webhooks` / `GET /pharos/api/webhooks/failures` / `GET|DELETE /pharos/api/inbox` / `POST /pharos/api/inbox/read` / `POST /pharos/api/inbox/digest`。
+  - `ctx.webServer.register`（同源路由，无独立端口）：`GET /pharos/api/stream`（SSE，25s 心跳）/ `POST /pharos/api/trigger`（远程触发，loopback 围栏 + `x-pharos-token`）/ `GET|PUT /pharos/api/config`（掩码语义 `***`=保留、`""`=清除）/ `POST /pharos/api/config/undo-reset`（撤销重置内存快照恢复）/ `POST /pharos/api/presence`（浏览器在场心跳）/ `GET /pharos/api/webhooks` / `GET /pharos/api/webhooks/failures` / `GET|DELETE /pharos/api/inbox` / `POST /pharos/api/inbox/read` / `POST /pharos/api/inbox/digest`。
   - 出站 webhook：企微/飞书/钉钉加签 + Slack / Discord / Bark / ntfy / Telegram Bot + 通用透传；默认 SSRF 防护（拦截回环/私网与 DNS 解析结果，恒拦云元数据/link-local，禁用重定向）、5s 超时、16KB 有界响应读取、2xx 业务错误识别、指数退避重试、失败环形缓冲 50 条与 URL 脱敏；受 quiet hours / events / 子代理分级过滤 / IM 托管会话去重 / 路由规则约束。
 
 ## 对标社区插件：做到了什么 / 没做什么

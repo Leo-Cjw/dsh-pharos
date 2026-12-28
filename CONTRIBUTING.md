@@ -20,15 +20,11 @@ When upgrading target DSH versions, re-verify entries in `docs/contract-m1.md` Â
 ## Development & Verification Checklist
 
 - Keep **zero runtime npm dependencies** (`package.json` has no `dependencies`).
-- Edit `lib/settings-view.js` (never hand-edit the inlined `#region settings-view` inside `lib/client.js`), then run:
-  ```bash
-  node tools/sync-settings-view.mjs
-  ```
-- When adding or renaming config keys, update all three sources together to preserve key parity (`test/smoke.mjs` enforces this):
+- Edit `lib/client.js` directly (single source for both notification runtime and settings view after PR #120 removed `lib/settings-view.js` and `tools/sync-settings-view.mjs`).
+- When adding or renaming config keys, update both sources together to preserve key parity (`test/smoke.mjs` enforces this):
   - `lib/host/store.js` (`DEFAULT_CONFIG`, `normalizeConfig`, `applyPutBody`)
-  - `lib/client.js` (top-level `DEFAULT_CONFIG`)
-  - `lib/settings-view.js` (`defaultConfig`, `writeLocalConfig`)
-- When adding or changing UI copy in `lib/settings-view.js`, add both `zh` and `en` entries to `STR` (key parity is enforced by `test/smoke.mjs`).
+  - `lib/client.js` (top-level `DEFAULT_CONFIG`, `defaultConfig`, `writeLocalConfig`)
+- When adding or changing UI copy in `lib/client.js`, add both `zh` and `en` entries to `STR` (key parity is enforced by `test/smoke.mjs`).
 - Run tests in both UTC and a non-UTC timezone before opening a PR:
   ```bash
   TZ=UTC npm test && TZ=Asia/Shanghai npm test

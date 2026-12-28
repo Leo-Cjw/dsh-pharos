@@ -2,6 +2,57 @@
 
 本文件记录 dsh-pharos 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.9.0] — 2026-12-28
+
+minor 版本：汇总 v0.8.0 之后合并的 8 个 PR（PR #99、#100、#101、#102、#103、#120、#121、#132）—— Webhook IP pinning/重试队列/长度截断、配置串行化与损坏保护、Host 全链路双语与可访问 Toast、收件箱分页与实时刷新、`hostNotify` 在场让位、Standard Webhooks 签名、默认配置优化、单源 `lib/client.js` 重构，以及第 3/4 轮共 18 项缺陷修复。
+
+### 新增与体验升级
+
+- **Webhook 安全与可靠性加固**（#73、#74、#77、#80，PR #99）：
+  - DNS 预校验 IP pinning 防 DNS rebinding 并拦截组播/保留网段（`224.0.0.0/4`、`240.0.0.0/4`、`198.18.0.0/15`、`ff00::/8` 等）。
+  - 重试遵循 `Retry-After` / Telegram `retry_after`、4xx 配置错立即失败免重试，引入指数退避 jitter 与钉钉 `msgUuid` 跨重试保持不变。
+  - 每 Webhook FIFO 串行队列、全局并发上限（4）与 `dispose()` 取消在途重试。
+  - 按渠道处理长度上限：企微 4096 字节 UTF-8、Telegram 4096 字符 HTML 安全截断、ntfy 标题字节上限、Discord 码点截断不切代理对。
+- **配置存储串行化、损坏保护与真实送达语义**（#78、#79，PR #100）：
+  - `lib/host/store.js` 为配置写入加 Promise 串行队列，消除并发 `PUT` 丢更新。
+  - 区分 `ENOENT` 与损坏 JSON，自动另存 `.corrupt-<ts>` 备份并在用户显式确认前拦截自动覆盖（HTTP `409`）。
+  - 区分「策略放行」与「真实渠道送达」：摘要与 `pharos_notify` 在无渠道或 Webhook 全部失败时返回 `delivered: false` 与原因，摘要保留未读不误标已读。
+- **Host 全链路国际化、可访问 Toast 与收件箱状态**（#81–#85、#91–#95，PR #101）：
+  - `noteFor`、工作流文案与离开摘要支持 `zh` / `en`（跟随 `language` 与 `auto`）。
+  - 页内兜底 Toast 补齐 `role`/`aria-live`、键盘聚焦与 Enter/Space 跳转、聚焦暂停及显式关闭按钮。
+  - 浏览器通知与 Toast 保留 `pharos_notify` 和离开摘要标题，摘要提供有效跳转目标。
+  - 收件箱区分 `loading` / `ok` / `error` / `offline` / 空态，写操作失败可见并支持重试；`/trigger` 返回去重原因；健康卡双语化与 Slack/Discord 预设模板。
+- **收件箱分页交互、`hostNotify` 在场让位与 Standard Webhooks 签名**（#86–#88、#96–#98，PR #102）：
+  - `GET /pharos/api/inbox` 支持 `limit` / `offset` 分页，界面支持「加载更多」、单条标已读、点击跳转会话与 SSE 实时刷新（静默刷新防闪烁）。
+  - 新增 `POST /pharos/api/presence` 浏览器可见/聚焦心跳，实现 `hostNotify` 在场让位与离场补位。
+  - `generic` Webhook 在填写 `secret` 时附带 Standard Webhooks v1.0.0 标准头（`webhook-id` / `webhook-timestamp` / `webhook-signature`），跨重试复用 `webhook-id`。
+  - SSE 广播增加背压断开与客户端集合上限；移除启动自动 `Notification.requestPermission()`。
+- **默认配置优化**（PR #103）：默认 `subagentFilterMode: "done-only"`、`awayDigest: true`、`skipImManagedWebhooks: true`。
+
+### 重构
+
+- **单源 `lib/client.js` 与冗余清理**（PR #120）：移除重复的 `lib/settings-view.js` 与 `tools/sync-settings-view.mjs`，收归 `lib/client.js` 为浏览器端唯一源文件。
+
+### 修复
+
+- **第 3 轮 8 项缺陷**（#104–#111，PR #121）：补齐客户端 `log()`；修复设置页自动保存竞态、`writeLocalConfig` 密钥打码与 `pagehide`/卸载 flush；修复 `hostNotify` 在浏览器「可见未聚焦」时双侧跳过；修复 Slack/Discord/Telegram 模板预设回退；看门狗补齐 `approval/decided`、`tool/result`、`tool/end` 清除等待态；删除 Webhook 时自动清理/停用孤儿路由规则；补齐禁用/静默期子代理登记与 SSE 建连快照回放；端到端透传 `severity` 并清理英文态残留中文。
+- **第 4 轮 10 项 P1 缺陷**（#122–#131，PR #132）：
+  - 「撤销重置」：800ms 内撤销取消待发 `PUT` 并恢复本地快照（含 webhooks）；超过 800ms 通过新增 `POST /pharos/api/config/undo-reset` 从服务端内存快照恢复完整配置（含明文 `apiToken` 与 Webhook `secret`）；常规 `PUT` 未知 id 仍按既有契约丢弃掩码；后续编辑立即失效快照；失败分支不再误报成功或回写打码快照，并补齐 `saveSeq`/`saveEditSeq` 过期请求保护。
+  - `store.dispose()` 保护排队写入（返回 `STORE_DISPOSED` / HTTP `503`），写入途中 `dispose()` 不将已落盘写入误报为 `503`。
+  - Windows 原生通知：保持 `validNativeNotification` 拒绝空 `sessionId`，客户端发送层使用 `"non-navigable"` 占位并钳制 `sessionId`/`title`/`body` 长度（激活不跳会话）；JS 与 PS1 双端剥离 XML 1.0 非法控制字符、`U+FFFE`/`U+FFFF` 及未配对代理项（保留合法 emoji 与 `\t`/`\n`/`\r`）。
+  - `language()` 改用 `||` 回退 `navigator.language`，避免空 `<html lang="">` 短路导致中文浏览器误落英文。
+  - `apiToken` 切 `"set"` 不再 800ms 自动关框；`apiToken` 与 Webhook `secret` 聚焦期间推迟自动保存与草稿覆盖，失焦后保存；已存 Webhook secret 新增中英双语「清除 / Clear」按钮。
+  - 本地 `ui-unread` / `ui-running` / `ui-pending` 边沿补齐跨标签去重（保留被抑制前台标签不占 key 语义）。
+  - 修复旧版 `skipSubagents: false` 与 `doneHiddenOnly: false` 在磁盘加载、PUT 与客户端加载时的迁移。
+  - `apply()` / `teardownAll()` 重置 `track` 追踪态与 `sseState = "closed"`。
+  - `volume === 0` 时 `playChime()` 在 `new AudioCtx()` 前早退防 `RangeError` 与 `AudioContext` 泄漏，调度抛错时安全关闭 `ac`。
+  - `package.json` `prepublishOnly` 恢复直调 `node test/smoke.mjs && node test/host.test.mjs && node test/windows-notifications.test.mjs`；更新 `CONTRIBUTING.md`、`docs/publish-npm.md` 与 `README.md` 过期口径。
+
+### 验证
+
+- 本地 3 套环境（`TZ=UTC`、`TZ=Asia/Shanghai`、`LANG=en_US.UTF-8`）：smoke v0.3 10 条通知 / M1 **599 项** + host **917 项** + windows-notifications 全部通过（Linux 按设计跳过 win32 专有 C#/PowerShell 检查）。
+- **未验证**：未在真实 Windows 桌面端实测 WinRT Toast 弹窗与 COM 激活跳转；未用真实第三方机器人凭据做线上端到端发送。
+
 ## [0.8.0] — 2026-12-24
 
 minor 版本：汇总 v0.7.0 之后合并的三批改动（PR #68、#69、#90）—— 通知收件箱与离开摘要、Slack/Discord 渠道与 SSRF 防护、`pharos_notify` Agent 主动通知工具、完整中英双语设置页与无障碍改进，以及 P0/高危 Webhook 安全可靠性修复。
