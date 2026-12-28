@@ -4980,6 +4980,25 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
     while (!res123.state.ended && RealDate.now() < deadline123) await wait(5);
     assert(res123.state.status === 503, `#123 PUT /config 遇 STORE_DISPOSED 返回 503（got=${res123.state.status}）`);
     close123();
+
+    // PR#132 re-review #3: 写入途中 dispose()，已落盘写入正常 resolve（不误报 503），后续排队写入仍抛 STORE_DISPOSED
+    const pNameMid = 'p123-mid';
+    const pDirMid = path.join(tmp123, 'profiles', pNameMid);
+    fs.mkdirSync(pDirMid, { recursive: true });
+    const pFileMid = path.join(pDirMid, 'pharos.json');
+    fs.writeFileSync(pFileMid, JSON.stringify({ enabled: true, sound: true, toast: true }), 'utf8');
+    const stMid = store.createStore({ get: (k) => (k === 'profileContext' ? { name: pNameMid } : undefined) }, { DSH_HOME: tmp123 });
+    const wInFlight = stMid.update({ sound: false });
+    await Promise.resolve(); // let wInFlight pass assertNotDisposed() and start writeAtomic
+    const wQueued = stMid.update({ toast: false });
+    stMid.dispose();
+    const inFlightRes = await wInFlight;
+    let queuedErr = null;
+    try { await wQueued; } catch (err) { queuedErr = err; }
+    const diskMid = JSON.parse(fs.readFileSync(pFileMid, 'utf8'));
+    assert(inFlightRes.sound === false && diskMid.sound === false && diskMid.toast === true
+      && stMid.getConfig() === null && queuedErr?.code === 'STORE_DISPOSED',
+    `PR#132 re-review #3 写入途中 dispose：已落盘写入正常返回、cache 保持 null、后续排队写入抛 STORE_DISPOSED（disk=${JSON.stringify(diskMid)}, queued=${queuedErr?.code}）`);
   } finally {
     fs.rmSync(tmp123, { recursive: true, force: true });
   }

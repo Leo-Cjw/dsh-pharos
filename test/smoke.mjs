@@ -4615,6 +4615,61 @@ if (!m1Ready) {
             volInput.props.onChange({ target: { value: '0.3' } });
             m1a(stateR4[9] === null && stateR4[24].pendingResetUndo === false,
               'PR#132-#2 重置后继续编辑立即清除撤销按钮与 pendingResetUndo 标记');
+
+            // (f) PR#132 re-review: 撤销请求在途 → 用户编辑 → 返回 409 / 迟到 GET 不得覆盖新编辑
+            {
+              let rejectUndoPost;
+              let resolveLateGet;
+              const staleReqs = [];
+              viewSandbox.fetch = (url, init) => {
+                const u = String(url);
+                const method = init?.method || 'GET';
+                staleReqs.push({ url: u, method });
+                if (u.includes('/pharos/api/config/undo-reset') && method === 'POST') {
+                  return new Promise((_res, rej) => { rejectUndoPost = rej; });
+                }
+                if (u.includes('/pharos/api/config') && method === 'GET') {
+                  return new Promise((res) => { resolveLateGet = res; });
+                }
+                return Promise.resolve({ ok: true, status: 200, json: async () => ({ ...dcR4, language: 'en' }) });
+              };
+              // 子场景 1：POST 在途时用户编辑 → POST 返回 409，直接丢弃，不发 GET、不改 notice
+              stateR4[0] = { ...dcR4, language: 'en', volume: 0.5, apiToken: '' };
+              stateR4[3] = { key: 'noticeResetDone', kind: 'ok' };
+              stateR4[9] = { cfg: { ...dcR4, language: 'en', apiToken: '***' }, webhooks: [{ _key: 'k-r4', id: 'w-r4', secret: '***' }] };
+              stateR4[24].pendingResetUndo = false;
+              stateR4[24].dirty = false;
+              tree = renderR4();
+              findNodes(tree, (n) => n.props && 'data-pharos-undo-reset' in n.props)[0].props.onClick();
+              tree = renderR4();
+              findNodes(tree, (n) => n.props && n.props.id === 'pharos-volume')[0].props.onChange({ target: { value: '0.7' } });
+              const err409 = Object.assign(new Error('HTTP 409'), { status: 409 });
+              rejectUndoPost(err409);
+              await m1Wait(30);
+              m1a(stateR4[0].volume === 0.7
+                && staleReqs.filter((x) => x.url.includes('/pharos/api/config') && x.method === 'GET').length === 0
+                && stateR4[3]?.key !== 'noticeUndoResetExpired',
+              `PR#132 re-review: POST undo-reset 在途时用户编辑，返回 409 不发 GET 且不覆盖新值（vol=${stateR4[0].volume}, notice=${JSON.stringify(stateR4[3])}）`);
+
+              // 子场景 2：POST 返回 409 启动 GET 后用户编辑 → 迟到 GET 返回旧值 0.5，不得覆盖 0.7
+              staleReqs.length = 0;
+              rejectUndoPost = null;
+              resolveLateGet = null;
+              stateR4[0] = { ...dcR4, language: 'en', volume: 0.5, apiToken: '' };
+              stateR4[9] = { cfg: { ...dcR4, language: 'en', apiToken: '***' }, webhooks: [{ _key: 'k-r4', id: 'w-r4', secret: '***' }] };
+              stateR4[24].pendingResetUndo = false;
+              stateR4[24].dirty = false;
+              tree = renderR4();
+              findNodes(tree, (n) => n.props && 'data-pharos-undo-reset' in n.props)[0].props.onClick();
+              rejectUndoPost(Object.assign(new Error('HTTP 409'), { status: 409 }));
+              await m1Wait(20);
+              tree = renderR4();
+              findNodes(tree, (n) => n.props && n.props.id === 'pharos-volume')[0].props.onChange({ target: { value: '0.7' } });
+              resolveLateGet({ ok: true, status: 200, json: async () => ({ ...dcR4, language: 'en', volume: 0.5, apiToken: '', webhooks: [] }) });
+              await m1Wait(30);
+              m1a(stateR4[0].volume === 0.7,
+                `PR#132 re-review: 409 触发的 GET 在途时用户编辑，迟到旧响应不覆盖新值（vol=${stateR4[0].volume}）`);
+            }
           } finally {
             if (stateR4[24]?.timer) { clearTimeout(stateR4[24].timer); stateR4[24].timer = null; }
             if (stateR4[24]) stateR4[24].unmounted = true;
