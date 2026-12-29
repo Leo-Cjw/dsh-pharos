@@ -1769,9 +1769,9 @@ if (!stats) {
     const parser = script.slice(0, script.indexOf('$history =')) + '\nConvertTo-Json -InputObject $nativeTags -Compress';
     const secondTag='pharos-wf-abc-def-1';
     const result=spawnSync(program,['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(parser,'utf16le').toString('base64')],
-      {input:JSON.stringify([tag,secondTag]),encoding:'utf8',shell:false,windowsHide:true,timeout:8000});
+      {input:JSON.stringify([tag,secondTag]),encoding:'utf8',shell:false,windowsHide:true,timeout:20000});
     assert(result.status===0 && JSON.parse(result.stdout).join(',')===[tag,secondTag].map(x=>'n#dsh-app://app#'+x).join(','),
-      '真实 Windows PowerShell 能逐条解析多 tag，防止 ConvertFrom-Json 嵌套数组导致假成功');
+      `真实 Windows PowerShell 能逐条解析多 tag，防止 ConvertFrom-Json 嵌套数组导致假成功（status=${result.status}, err=${result.error?.code || 'none'}）`);
   }
   let error;
   try { await removeWindowsWorkflowHistory([tag], {platform:'win32',launch:() => {
@@ -5120,6 +5120,7 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
   // #139: SSRF 拦截 IPv6 翻译/隧道/保留前缀及内嵌云元数据地址，不误拦公网 IPv4/IPv6
   const alwaysBlockedV6 = [
     '64:ff9b::169.254.169.254',
+    '64:ff9b:1::169.254.169.254',
     '::169.254.169.254',
     '::ffff:0:169.254.169.254',
     '2002:a9fe:a9fe::1',
