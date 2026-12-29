@@ -5002,6 +5002,353 @@ if (!m1Ready) {
           `#131 prepublishOnly 直调 node 测试不依赖 npm（got=${pp}）`);
         }
       }
+      // ---- Round 5 P1 回归：#134 / #136 / #137 / #138 / #140 ----
+      {
+        const dcR5 = internals.defaultConfig();
+
+        // #134: 多标签 hostNotify 让位不抢占跨标签去重 key；禁用态 notifyAttention 不毒化跨标签去重
+        {
+          const makeSharedR5 = () => {
+            const m = new Map();
+            return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => { m.set(k, String(v)); }, removeItem: (k) => { m.delete(k); } };
+          };
+          const makeMacTab = (storage, visState, opts134 = {}) => {
+            const r = m1Reload({
+              bag: { pageFocus: visState === 'visible', notifPerm: 'granted', visibilityState: visState },
+              userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)',
+              fetch: async (url) => {
+                if (String(url).includes('/pharos/api/config')) {
+                  return {
+                    ok: true, status: 200,
+                    json: async () => ({
+                      enabled: opts134.enabled !== false,
+                      toast: true, sound: true, hostNotify: true,
+                      hostNotifySupported: true, hostPlatform: 'darwin',
+                      doneNotifyMode: 'always', minIntervalMs: 0,
+                      quietHours: { enabled: false, start: '23:00', end: '08:00' },
+                    }),
+                  };
+                }
+                return { ok: true, status: 200, json: async () => ({ ok: true, active: false }) };
+              },
+            });
+            r.context.window.localStorage = storage;
+            return r;
+          };
+          const st134 = makeSharedR5();
+          const rHidden = makeMacTab(st134, 'hidden');
+          const rVisible = makeMacTab(st134, 'visible');
+          global.EventSource.instances.length = 0;
+          const uiH = m1Apply(rHidden, { extraRows: { S134: { id: 'S134', displayTitle: 'S134' } } });
+          const esH = rHidden.ES.instances.at(-1);
+          const uiV = m1Apply(rVisible, { extraRows: { S134: { id: 'S134', displayTitle: 'S134' } } });
+          const esV = rVisible.ES.instances.at(-1);
+          await m1Wait(30);
+          uiH.tick(); uiV.tick();
+          // SSE error: 隐藏标签先收到 → 让位且不占 key → 可见标签正常弹 1 次
+          const fErr134 = m1Frame('error', 'S134', 'boom', { dedupeKey: 'dk-134-err' });
+          esH.dispatch(fErr134, 'pharos');
+          esV.dispatch(fErr134, 'pharos');
+          // SSE done: 隐藏标签先收到 → 让位且不占 key → 可见标签正常弹 1 次
+          const fDone134 = m1Frame('done', 'S134', 'done', { dedupeKey: 'dk-134-done' });
+          esH.dispatch(fDone134, 'pharos');
+          esV.dispatch(fDone134, 'pharos');
+          // ui-pending attention: 隐藏标签先触发 → 让位且不占 key → 可见标签正常弹 1 次
+          const pending = { kind: 'approval', toolName: 'bash', key: 'att-134' };
+          uiH.status.set('S134', { running: true, pendingInteraction: pending, completionUnread: false }); uiH.tick();
+          uiV.status.set('S134', { running: true, pendingInteraction: pending, completionUnread: false }); uiV.tick();
+          await m1Wait(30);
+          m1a(rHidden.bag.notifications.length === 0 && rVisible.bag.notifications.length === 3,
+            `#134 隐藏标签让位不抢占跨标签去重 key，可见标签正常投递全部 3 类通知（hidden=${rHidden.bag.notifications.length}, visible=${rVisible.bag.notifications.length}）`);
+          uiH.teardown(); uiV.teardown();
+
+          // 禁用态标签 notifyAttention 不毒化启用态标签
+          const st134b = makeSharedR5();
+          const rDis = makeMacTab(st134b, 'visible', { enabled: false });
+          const rEn = makeMacTab(st134b, 'visible', { enabled: true });
+          const uiDis = m1Apply(rDis, { extraRows: { S134B: { id: 'S134B', displayTitle: 'S134B' } } });
+          const uiEn = m1Apply(rEn, { extraRows: { S134B: { id: 'S134B', displayTitle: 'S134B' } } });
+          await m1Wait(30);
+          uiDis.tick(); uiEn.tick();
+          const p134b = { kind: 'approval', toolName: 'bash', key: 'att-134b' };
+          uiDis.status.set('S134B', { running: true, pendingInteraction: p134b, completionUnread: false }); uiDis.tick();
+          uiEn.status.set('S134B', { running: true, pendingInteraction: p134b, completionUnread: false }); uiEn.tick();
+          await m1Wait(20);
+          m1a(rDis.bag.notifications.length === 0 && rEn.bag.notifications.length === 1,
+            `#134 禁用态标签 notifyAttention 不阻塞启用态标签提醒（dis=${rDis.bag.notifications.length}, en=${rEn.bag.notifications.length}）`);
+          uiDis.teardown(); uiEn.teardown();
+        }
+
+        // #136: 撤销重置失败重试保留 recordResetUndo、未落盘直接撤销、连点防重、完成态文案
+        {
+          const origUseState136 = reactMock.useState;
+          const origFetch136 = viewSandbox.fetch;
+          const origConfirm136 = viewSandbox.confirm;
+          const origStorage136 = viewSandbox.localStorage;
+          const mem136 = new Map();
+          const reqs136 = [];
+          let putFail = false;
+          let resolvePost;
+          const state136 = {
+            0: { ...dcR5, language: 'en', apiToken: '***' },
+            1: [{ _key: 'k-136', id: 'w-136', name: 'Slack', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '***', _secretDirty: false, _secretCleared: false, _hasSecret: true, events: [], enabled: true, template: 't' }],
+            2: 'ok',
+          };
+          let sIdx136 = 0;
+          viewSandbox.confirm = () => true;
+          viewSandbox.localStorage = { getItem: (k) => (mem136.has(k) ? mem136.get(k) : null), setItem: (k, v) => { mem136.set(k, String(v)); } };
+          viewSandbox.fetch = (url, init) => {
+            const u = String(url);
+            const method = init?.method || 'GET';
+            const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+            reqs136.push({ url: u, method, body });
+            if (u.includes('/pharos/api/config/undo-reset') && method === 'POST') {
+              return new Promise((res) => { resolvePost = res; });
+            }
+            if (u.includes('/pharos/api/config') && method === 'PUT') {
+              if (putFail) return Promise.resolve({ ok: false, status: 500, statusText: 'Err', json: async () => ({ error: 'boom' }) });
+              return Promise.resolve({ ok: true, status: 200, json: async () => ({ ...dcR5, language: 'en', apiToken: '', webhooks: [] }) });
+            }
+            return Promise.resolve({ ok: true, status: 200, json: async () => ({ failures: [] }) });
+          };
+          reactMock.useState = (init) => {
+            const i = sIdx136++;
+            if (!(i in state136)) state136[i] = typeof init === 'function' ? init() : init;
+            return [state136[i], (v) => { state136[i] = typeof v === 'function' ? v(state136[i]) : v; }];
+          };
+          const render136 = () => { sIdx136 = 0; return internals.PharosSettingsView(); };
+          try {
+            // (a) <800ms 取消重置 → 文案为 noticeUndoResetDone 而非 saving
+            let tree = render136();
+            findNodes(tree, (n) => n.type === 'button' && n.children?.join?.('') === 'Reset defaults')[0].props.onClick();
+            tree = render136();
+            findNodes(tree, (n) => n.props && 'data-pharos-undo-reset' in n.props)[0].props.onClick();
+            m1a(state136[3]?.key === 'noticeUndoResetDone', `#136 800ms 内取消重置文案为 noticeUndoResetDone（got=${JSON.stringify(state136[3])}）`);
+
+            // (b) 重置 PUT 失败 → 重试保存仍携带 recordResetUndo: true
+            putFail = true;
+            reqs136.length = 0;
+            tree = render136();
+            findNodes(tree, (n) => n.type === 'button' && n.children?.join?.('') === 'Reset defaults')[0].props.onClick();
+            await m1Wait(900);
+            putFail = false;
+            tree = render136();
+            findNodes(tree, (n) => n.props && 'data-pharos-retry-save' in n.props)[0].props.onClick();
+            await m1Wait(30);
+            const puts136 = reqs136.filter((x) => x.url.includes('/pharos/api/config') && x.method === 'PUT');
+            m1a(puts136.length === 2 && puts136[0].body?.recordResetUndo === true && puts136[1].body?.recordResetUndo === true,
+              `#136 重置 PUT 失败后点重试保存仍携带 recordResetUndo:true（got=${JSON.stringify(puts136.map((p) => p.body?.recordResetUndo))}）`);
+
+            // (c) 重置 PUT 失败 → 直接点撤销重置走本地恢复，不发 POST /config/undo-reset
+            putFail = true;
+            reqs136.length = 0;
+            state136[0] = { ...dcR5, language: 'en', apiToken: '***' };
+            state136[1] = [{ _key: 'k-136', id: 'w-136', name: 'Slack', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '***', _secretDirty: false, _secretCleared: false, _hasSecret: true, events: [], enabled: true, template: 't' }];
+            tree = render136();
+            findNodes(tree, (n) => n.type === 'button' && n.children?.join?.('') === 'Reset defaults')[0].props.onClick();
+            await m1Wait(900);
+            tree = render136();
+            findNodes(tree, (n) => n.props && 'data-pharos-undo-reset' in n.props)[0].props.onClick();
+            await m1Wait(20);
+            m1a(reqs136.filter((x) => x.url.includes('/config/undo-reset')).length === 0
+              && state136[0].apiToken === '***' && state136[1].length === 1
+              && state136[3]?.key === 'noticeUndoResetDone',
+            `#136 重置 PUT 失败后直接撤销走本地恢复且文案为 noticeUndoResetDone（got=${JSON.stringify(state136[3])}）`);
+
+            // (d) 撤销按钮 saving 期间禁用 + 连点只发 1 次 POST + 成功后文案为 noticeUndoResetDone
+            putFail = false;
+            reqs136.length = 0;
+            state136[9] = { cfg: { ...dcR5, language: 'en', apiToken: '***' }, webhooks: [{ _key: 'k-136', id: 'w-136', secret: '***' }] };
+            state136[24].pendingResetUndo = false;
+            state136[24].dirty = false;
+            state136[4] = false;
+            tree = render136();
+            const undoEl = findNodes(tree, (n) => n.props && 'data-pharos-undo-reset' in n.props)[0];
+            undoEl.props.onClick();
+            undoEl.props.onClick();
+            tree = render136();
+            const undoWhileSaving = findNodes(tree, (n) => n.props && 'data-pharos-undo-reset' in n.props)[0];
+            m1a(undoWhileSaving?.props?.disabled === true
+              && reqs136.filter((x) => x.url.includes('/config/undo-reset')).length === 1,
+            `#136 撤销请求在途时按钮禁用且连点仅发 1 次 POST（disabled=${undoWhileSaving?.props?.disabled}, count=${reqs136.filter((x) => x.url.includes('/config/undo-reset')).length}）`);
+            resolvePost({ ok: true, status: 200, json: async () => ({ ...dcR5, language: 'en', apiToken: '***', webhooks: [{ id: 'w-136', name: 'Slack', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '***', events: [], enabled: true, template: 't' }] }) });
+            await m1Wait(30);
+            m1a(state136[3]?.key === 'noticeUndoResetDone',
+              `#136 POST /config/undo-reset 成功后文案为 noticeUndoResetDone（got=${JSON.stringify(state136[3])}）`);
+          } finally {
+            if (state136[24]?.timer) { clearTimeout(state136[24].timer); state136[24].timer = null; }
+            if (state136[24]) state136[24].unmounted = true;
+            reactMock.useState = origUseState136;
+            viewSandbox.fetch = origFetch136;
+            viewSandbox.confirm = origConfirm136;
+            viewSandbox.localStorage = origStorage136;
+          }
+        }
+
+        // #137: 新增行 _secretDirty=false；误触回删保留原密钥；显式清除显示 whSecretCleared 并发送空串
+        {
+          const origUseState137 = reactMock.useState;
+          const origFetch137 = viewSandbox.fetch;
+          const origStorage137 = viewSandbox.localStorage;
+          const puts137 = [];
+          const state137 = {
+            0: { ...dcR5, language: 'en' },
+            1: [{ _key: 'k-137', id: 'w-137', name: 'WH', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '***', _secretDirty: false, _secretCleared: false, _hasSecret: true, events: [], enabled: true, template: 't' }],
+            2: 'ok',
+          };
+          let sIdx137 = 0;
+          viewSandbox.localStorage = { getItem: () => null, setItem: () => {} };
+          viewSandbox.fetch = (url, init) => {
+            if (init?.method === 'PUT' && String(url).includes('/pharos/api/config')) {
+              const body = JSON.parse(String(init.body || '{}'));
+              puts137.push(body);
+              return Promise.resolve({ ok: true, status: 200, json: async () => ({ ...dcR5, language: 'en', webhooks: (body.webhooks || []).map((w) => ({ ...w, secret: w.secret ? '***' : '' })) }) });
+            }
+            return Promise.resolve({ ok: true, status: 200, json: async () => ({ failures: [] }) });
+          };
+          reactMock.useState = (init) => {
+            const i = sIdx137++;
+            if (!(i in state137)) state137[i] = typeof init === 'function' ? init() : init;
+            return [state137[i], (v) => { state137[i] = typeof v === 'function' ? v(state137[i]) : v; }];
+          };
+          const render137 = () => { sIdx137 = 0; return internals.PharosSettingsView(); };
+          try {
+            let tree = render137();
+            // 新增行 _secretDirty=false 且不显 "Will replace existing value"
+            findNodes(tree, (n) => n.type === 'button' && n.children?.join?.('') === '+ Add')[0].props.onClick();
+            tree = render137();
+            const addedRow = state137[1][1];
+            m1a(addedRow?._secretDirty === false && !collectNodeText(tree).includes('Will replace existing value'),
+              '#137 addRow 初始 _secretDirty=false 且不误显 Will replace existing value');
+            // 已有密钥输入 'a' 再退格清空并失焦 → 保留 '***'
+            const secIn = findNodes(tree, (n) => n.props && n.props.id === 'pharos-wh-secret-k-137')[0];
+            secIn.props.onFocus();
+            secIn.props.onChange({ target: { value: 'a' } });
+            render137();
+            secIn.props.onChange({ target: { value: '' } });
+            tree = render137();
+            secIn.props.onBlur();
+            await m1Wait(900);
+            m1a(puts137.length >= 1 && puts137.at(-1).webhooks[0]?.secret === '***' && state137[1][0]._secretDirty === false,
+              `#137 已有密钥行输入后退格清空保留原密钥 ***（got=${JSON.stringify(puts137.at(-1)?.webhooks?.[0]?.secret)}）`);
+            // 显式 Clear 按钮 → 显示 whSecretCleared 并发送 secret: ''
+            puts137.length = 0;
+            tree = render137();
+            findNodes(tree, (n) => n.props && n.props['data-pharos-clear-secret'] === 'k-137')[0].props.onClick();
+            tree = render137();
+            m1a(collectNodeText(tree).includes('Will clear existing secret on save'),
+              '#137 点击清除按钮后提示 Will clear existing secret on save');
+            await m1Wait(900);
+            m1a(puts137.length === 1 && puts137[0].webhooks[0]?.secret === '',
+              '#137 显式清除按钮保存时发送空 secret');
+          } finally {
+            if (state137[24]?.timer) { clearTimeout(state137[24].timer); state137[24].timer = null; }
+            if (state137[24]) state137[24].unmounted = true;
+            reactMock.useState = origUseState137;
+            viewSandbox.fetch = origFetch137;
+            viewSandbox.localStorage = origStorage137;
+          }
+        }
+
+        // #138: mergeConfig 与 PharosSettingsView 容错 quietHours:null，清空时间框不写入 ''
+        {
+          const origUseState138 = reactMock.useState;
+          const mNull = internals.mergeConfig(null, { quietHours: null });
+          m1a(mNull.quietHours && mNull.quietHours.start === '23:00' && mNull.quietHours.end === '08:00',
+            '#138 mergeConfig(null, { quietHours: null }) 规范化为默认对象');
+          const state138 = { 0: { ...dcR5, language: 'en', quietHours: null }, 1: [], 2: 'ok' };
+          let sIdx138 = 0;
+          reactMock.useState = (init) => {
+            const i = sIdx138++;
+            if (!(i in state138)) state138[i] = typeof init === 'function' ? init() : init;
+            return [state138[i], (v) => { state138[i] = typeof v === 'function' ? v(state138[i]) : v; }];
+          };
+          try {
+            const tree138 = internals.PharosSettingsView();
+            const startEl = findNodes(tree138, (n) => n.props && n.props.id === 'pharos-quiet-start')[0];
+            m1a(Boolean(startEl) && startEl.props.value === '23:00', '#138 quietHours:null 渲染不崩溃并回退 23:00');
+            state138[0] = { ...dcR5, language: 'en', quietHours: { enabled: true, start: '22:00', end: '07:00' } };
+            sIdx138 = 0;
+            const tree138b = internals.PharosSettingsView();
+            findNodes(tree138b, (n) => n.props && n.props.id === 'pharos-quiet-start')[0].props.onChange({ target: { value: '' } });
+            m1a(state138[0].quietHours.start === '22:00', '#138 清空时间框不覆盖原有效 start');
+          } finally {
+            if (state138[24]?.timer) { clearTimeout(state138[24].timer); state138[24].timer = null; }
+            if (state138[24]) state138[24].unmounted = true;
+            reactMock.useState = origUseState138;
+          }
+        }
+
+        // #140: 初载 useEffect 收到旧版预设模板时触发 scheduleSave() 回写迁移结果；configLoadError 时不自动回写
+        {
+          const origUseState140 = reactMock.useState;
+          const origUseEffect140 = reactMock.useEffect;
+          const origFetch140 = viewSandbox.fetch;
+          const origStorage140 = viewSandbox.localStorage;
+          const legacyTpl = '### {title}\n\n**{note}**\n\n> {summary}\n> {time}';
+          const runMount140 = async (withLoadError) => {
+            const puts140 = [];
+            const effects140 = [];
+            const state140 = {};
+            let sIdx140 = 0;
+            viewSandbox.localStorage = { getItem: () => null, setItem: () => {} };
+            viewSandbox.fetch = (url, init) => {
+              const u = String(url);
+              const method = init?.method || 'GET';
+              if (u.includes('/pharos/api/config') && method === 'GET') {
+                return Promise.resolve({
+                  ok: true, status: 200,
+                  json: async () => ({
+                    ...dcR5, language: 'en',
+                    ...(withLoadError ? { configLoadError: { error: 'bad json' } } : {}),
+                    webhooks: [{ id: 'w-140', name: 'DT', channel: 'dingtalk', url: 'https://oapi.dingtalk.com/robot/send?access_token=t', secret: '', events: [], enabled: true, template: legacyTpl }],
+                  }),
+                });
+              }
+              if (u.includes('/pharos/api/config') && method === 'PUT') {
+                puts140.push(JSON.parse(String(init.body || '{}')));
+                return Promise.resolve({ ok: true, status: 200, json: async () => ({ ...dcR5, language: 'en', webhooks: [] }) });
+              }
+              if (u.includes('/pharos/api/webhooks')) {
+                return Promise.resolve({ ok: true, status: 200, json: async () => [] });
+              }
+              return Promise.resolve({ ok: true, status: 200, json: async () => ({ failures: [], items: [], unreadCount: 0, total: 0, hasMore: false }) });
+            };
+            reactMock.useState = (init) => {
+              const i = sIdx140++;
+              if (!(i in state140)) state140[i] = typeof init === 'function' ? init() : init;
+              return [state140[i], (v) => { state140[i] = typeof v === 'function' ? v(state140[i]) : v; }];
+            };
+            reactMock.useEffect = (fn, deps) => {
+              if (Array.isArray(deps) && deps.length === 0) effects140.push(fn);
+            };
+            try {
+              sIdx140 = 0; internals.PharosSettingsView();
+              const cleanups = effects140.map((fn) => fn());
+              await m1Wait(40);
+              sIdx140 = 0; internals.PharosSettingsView(); // 刷新 saveBox.latest
+              await m1Wait(900);
+              cleanups.forEach((c) => { if (typeof c === 'function') c(); });
+              return puts140;
+            } finally {
+              if (state140[24]?.timer) { clearTimeout(state140[24].timer); state140[24].timer = null; }
+              if (state140[24]) state140[24].unmounted = true;
+            }
+          };
+          try {
+            const putsOk = await runMount140(false);
+            m1a(putsOk.length === 1 && putsOk[0].webhooks?.[0]?.template === internals.PRESET_TEMPLATES.concise,
+              `#140 初载检测到旧预设模板自动触发回写迁移（puts=${putsOk.length}, tpl=${JSON.stringify(putsOk[0]?.webhooks?.[0]?.template)}）`);
+            const putsErr = await runMount140(true);
+            m1a(putsErr.length === 0, `#140 configLoadError 存在时不自动回写旧模板（puts=${putsErr.length}）`);
+          } finally {
+            reactMock.useState = origUseState140;
+            reactMock.useEffect = origUseEffect140;
+            viewSandbox.fetch = origFetch140;
+            viewSandbox.localStorage = origStorage140;
+          }
+        }
+      }
     }
   }
 }
