@@ -5086,6 +5086,37 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
     }).done).body);
     assert(tOff.delivered === false && tOff.reason === 'no-channel',
       `#135 浏览器通道全关且无 webhook 时 /trigger 返回 no-channel（${JSON.stringify(tOff)}）`);
+
+    // 权限 denied + 页面隐藏 + toast=true + sound=false + blinkFallback=false → 不误报 sseDelivered
+    await putConfig(ctx, { enabled: true, toast: true, sound: false, blinkFallback: false, hostNotify: false, webhooks: [] });
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: { clientId: 'c135-hidden', visible: false, focused: false, toastCapable: false },
+    }).done;
+    fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'S135-H', header: { title: 'Hidden' } } });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'S135-H', header: { title: 'Hidden' } } });
+    await wait(20);
+    const dHidden = JSON.parse((await callApi(ctx, '/pharos/api/inbox/digest', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: {},
+    }).done).body);
+    const gHidden = JSON.parse((await callApi(ctx, '/pharos/api/inbox').done).body);
+    assert(dHidden.delivered === false && dHidden.reason === 'no-channel' && gHidden.unreadCount >= 1,
+      `#135 权限 denied 且页面隐藏时 digest 不误报送达并保留未读（d=${JSON.stringify(dHidden)}, unread=${gHidden.unreadCount}）`);
+    const pnHidden = await tools135[0].execute({ message: 'hi-hidden' }, { agent: { id: 'PN135H', session: { id: 'PN135H' } } });
+    assert(pnHidden.ok === true && pnHidden.delivered === false && pnHidden.reason === 'no-channel',
+      `#135 权限 denied 且页面隐藏时 pharos_notify 返回 no-channel（${JSON.stringify(pnHidden)}）`);
+
+    // 页面变为可见（DOM toast 可见）→ digest 正常计为送达并标已读
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: { clientId: 'c135-hidden', visible: true, focused: false, toastCapable: false },
+    }).done;
+    const dVisible = JSON.parse((await callApi(ctx, '/pharos/api/inbox/digest', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: {},
+    }).done).body);
+    const gVisible = JSON.parse((await callApi(ctx, '/pharos/api/inbox').done).body);
+    assert(dVisible.delivered === true && gVisible.unreadCount === 0,
+      `#135 页面可见时 DOM toast 可送达，digest 返回 delivered=true 并标已读（d=${JSON.stringify(dVisible)}, unread=${gVisible.unreadCount}）`);
     void busFrames;
   } finally {
     disposer();
@@ -5121,6 +5152,10 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
   const alwaysBlockedV6 = [
     '64:ff9b::169.254.169.254',
     '64:ff9b:1::169.254.169.254',
+    '64:ff9b:1:a9fe:0:a9fe::',
+    '64:ff9b:1:a9fe:a9:fe00::',
+    '64:ff9b:1:a9:fe:a9fe::',
+    '64:ff9b:1:0:a9:fea9:fe00:0',
     '::169.254.169.254',
     '::ffff:0:169.254.169.254',
     '2002:a9fe:a9fe::1',
@@ -5146,8 +5181,9 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
       `#139 默认策略拦截特殊 IPv6 地址 ${addr}`);
   }
   assert(webhook.validateWebhookIp('::1', { allowPrivate: true }).ok === true
-    && webhook.validateWebhookIp('::ffff:127.0.0.1', { allowPrivate: true }).ok === true,
-  '#139 allowPrivate=true 仍放行 ::1 与 ::ffff:127.0.0.1');
+    && webhook.validateWebhookIp('::ffff:127.0.0.1', { allowPrivate: true }).ok === true
+    && webhook.validateWebhookIp('64:ff9b:1::10.0.0.1', { allowPrivate: true }).ok === true,
+  '#139 allowPrivate=true 仍放行 ::1、::ffff:127.0.0.1 与合法私网 NAT64');
   assert(webhook.validateWebhookIp('93.184.216.34', { allowPrivate: false }).ok === true
     && webhook.validateWebhookIp('2606:2800:220:1:248:1893:25c8:1946', { allowPrivate: false }).ok === true,
   '#139 不误拦公网 IPv4 93.184.216.34 与公网 IPv6');

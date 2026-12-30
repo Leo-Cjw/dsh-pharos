@@ -2106,7 +2106,7 @@ if (!m1Ready) {
     m1a(api.debug().desktopNativeNotifications===true,'Windows native capability comes from the host');
     for(let i=0;i<5;i++)es.dispatch(m1Frame('workflow','native-child','native-'+i,{dedupeKey:'native-'+i}),'pharos');
     await m1Wait(30);
-    m1a(r.bag.notifications.length===0 && posts.filter(p=>p.opts.method==='POST').length===5,'native Windows uses the host, without Web Notification duplicates');
+    m1a(r.bag.notifications.length===0 && posts.filter(p=>p.opts.method==='POST' && p.url.endsWith('native-notifications')).length===5,'native Windows uses the host, without Web Notification duplicates');
     m1a(api.debug().nativeNotifications.length===3,'native client keeps the latest three workflow activation keys');
     const payload=JSON.parse(posts.filter(p=>p.url.endsWith('native-notifications')).at(-1).opts.body);
     const activation={kind:'native-notification',action:'activated',clientId:payload.clientId,key:payload.key,sessionId:payload.sessionId,autoFocus:true};
@@ -5077,6 +5077,58 @@ if (!m1Ready) {
           m1a(rDis.bag.notifications.length === 0 && rEn.bag.notifications.length === 1,
             `#134 禁用态标签 notifyAttention 不阻塞启用态标签提醒（dis=${rDis.bag.notifications.length}, en=${rEn.bag.notifications.length}）`);
           uiDis.teardown(); uiEn.teardown();
+
+          // Linux 多标签 hostNotify：双隐藏标签让位 & 隐藏+可见标签，提示音均只播 1 次
+          const makeLinuxTab = (storage, visState) => {
+            const r = m1Reload({
+              bag: { pageFocus: visState === 'visible', notifPerm: 'granted', visibilityState: visState },
+              userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
+              fetch: async (url) => {
+                if (String(url).includes('/pharos/api/config')) {
+                  return {
+                    ok: true, status: 200,
+                    json: async () => ({
+                      enabled: true, toast: true, sound: true, hostNotify: true,
+                      hostNotifySupported: true, hostPlatform: 'linux',
+                      doneNotifyMode: 'always', minIntervalMs: 0,
+                      quietHours: { enabled: false, start: '23:00', end: '08:00' },
+                    }),
+                  };
+                }
+                return { ok: true, status: 200, json: async () => ({ ok: true, active: false }) };
+              },
+            });
+            r.context.window.localStorage = storage;
+            return r;
+          };
+          const stLinuxA = makeSharedR5();
+          const lH1 = makeLinuxTab(stLinuxA, 'hidden');
+          const lH2 = makeLinuxTab(stLinuxA, 'hidden');
+          const uiLH1 = m1Apply(lH1, { extraRows: { SL1: { id: 'SL1', displayTitle: 'SL1' } } });
+          const uiLH2 = m1Apply(lH2, { extraRows: { SL1: { id: 'SL1', displayTitle: 'SL1' } } });
+          await m1Wait(30);
+          const fLinux1 = m1Frame('error', 'SL1', 'boom', { dedupeKey: 'dk-linux-hh' });
+          const beforeLH = lH1.bag.audioCtx + lH2.bag.audioCtx;
+          lH1.ES.instances.at(-1).dispatch(fLinux1, 'pharos');
+          lH2.ES.instances.at(-1).dispatch(fLinux1, 'pharos');
+          const playedLH = (lH1.bag.audioCtx + lH2.bag.audioCtx) - beforeLH;
+          m1a(playedLH === 1, `#134 Linux 双隐藏标签让位时提示音跨标签仅播 1 次（got=${playedLH}）`);
+          uiLH1.teardown(); uiLH2.teardown();
+
+          const stLinuxB = makeSharedR5();
+          const lH3 = makeLinuxTab(stLinuxB, 'hidden');
+          const lV3 = makeLinuxTab(stLinuxB, 'visible');
+          const uiLH3 = m1Apply(lH3, { extraRows: { SL2: { id: 'SL2', displayTitle: 'SL2' } } });
+          const uiLV3 = m1Apply(lV3, { extraRows: { SL2: { id: 'SL2', displayTitle: 'SL2' } } });
+          await m1Wait(30);
+          const fLinux2 = m1Frame('error', 'SL2', 'boom', { dedupeKey: 'dk-linux-hv' });
+          const beforeHV = lH3.bag.audioCtx + lV3.bag.audioCtx;
+          lH3.ES.instances.at(-1).dispatch(fLinux2, 'pharos');
+          lV3.ES.instances.at(-1).dispatch(fLinux2, 'pharos');
+          const playedHV = (lH3.bag.audioCtx + lV3.bag.audioCtx) - beforeHV;
+          m1a(lV3.bag.notifications.length === 1 && playedHV === 1,
+            `#134 Linux 隐藏+可见标签下可见标签正常弹窗且提示音仅播 1 次（notif=${lV3.bag.notifications.length}, audio=${playedHV}）`);
+          uiLH3.teardown(); uiLV3.teardown();
         }
 
         // #136: 撤销重置失败重试保留 recordResetUndo、未落盘直接撤销、连点防重、完成态文案
@@ -5088,6 +5140,8 @@ if (!m1Ready) {
           const mem136 = new Map();
           const reqs136 = [];
           let putFail = false;
+          let putNetworkFail = false;
+          let postUndoStatus = 200;
           let resolvePost;
           const state136 = {
             0: { ...dcR5, language: 'en', apiToken: '***' },
@@ -5103,9 +5157,16 @@ if (!m1Ready) {
             const body = init?.body ? JSON.parse(String(init.body)) : undefined;
             reqs136.push({ url: u, method, body });
             if (u.includes('/pharos/api/config/undo-reset') && method === 'POST') {
+              if (postUndoStatus === 409) {
+                return Promise.resolve({ ok: false, status: 409, statusText: 'Conflict', json: async () => ({ error: 'expired' }) });
+              }
               return new Promise((res) => { resolvePost = res; });
             }
+            if (u.includes('/pharos/api/config') && method === 'GET') {
+              return Promise.resolve({ ok: true, status: 200, json: async () => ({ ...dcR5, language: 'en', apiToken: '***', webhooks: [] }) });
+            }
             if (u.includes('/pharos/api/config') && method === 'PUT') {
+              if (putNetworkFail) return Promise.reject(new TypeError('Failed to fetch'));
               if (putFail) return Promise.resolve({ ok: false, status: 500, statusText: 'Err', json: async () => ({ error: 'boom' }) });
               return Promise.resolve({ ok: true, status: 200, json: async () => ({ ...dcR5, language: 'en', apiToken: '', webhooks: [] }) });
             }
@@ -5175,6 +5236,41 @@ if (!m1Ready) {
             await m1Wait(30);
             m1a(state136[3]?.key === 'noticeUndoResetDone',
               `#136 POST /config/undo-reset 成功后文案为 noticeUndoResetDone（got=${JSON.stringify(state136[3])}）`);
+
+            // (e) 重置 PUT 网络中断（响应丢失）→ 点撤销必须走 POST /config/undo-reset；409 时 GET /config 对账
+            putFail = false;
+            putNetworkFail = true;
+            postUndoStatus = 200;
+            reqs136.length = 0;
+            state136[0] = { ...dcR5, language: 'en', apiToken: '***' };
+            state136[1] = [{ _key: 'k-136', id: 'w-136', name: 'Slack', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '***', _secretDirty: false, _secretCleared: false, _hasSecret: true, events: [], enabled: true, template: 't' }];
+            tree = render136();
+            findNodes(tree, (n) => n.type === 'button' && n.children?.join?.('') === 'Reset defaults')[0].props.onClick();
+            await m1Wait(900);
+            tree = render136();
+            findNodes(tree, (n) => n.props && 'data-pharos-undo-reset' in n.props)[0].props.onClick();
+            await m1Wait(20);
+            m1a(reqs136.filter((x) => x.url.includes('/config/undo-reset') && x.method === 'POST').length === 1,
+              `#136 重置 PUT 网络异常后撤销必须发起 POST /config/undo-reset（reqs=${JSON.stringify(reqs136.map((x) => `${x.method} ${x.url}`))}）`);
+            resolvePost({ ok: true, status: 200, json: async () => ({ ...dcR5, language: 'en', apiToken: '***', webhooks: [{ id: 'w-136', name: 'Slack', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '***', events: [], enabled: true, template: 't' }] }) });
+            await m1Wait(20);
+            m1a(state136[3]?.key === 'noticeUndoResetDone' && state136[0].apiToken === '***',
+              `#136 网络异常后 undo-reset 200 恢复服务端配置`);
+
+            // 409 时触发 GET /config 对账
+            reqs136.length = 0;
+            postUndoStatus = 409;
+            state136[0] = { ...dcR5, language: 'en', apiToken: '***' };
+            state136[1] = [{ _key: 'k-136', id: 'w-136', name: 'Slack', channel: 'slack', url: 'https://hooks.slack.com/services/a/b/c', secret: '***', _secretDirty: false, _secretCleared: false, _hasSecret: true, events: [], enabled: true, template: 't' }];
+            tree = render136();
+            findNodes(tree, (n) => n.type === 'button' && n.children?.join?.('') === 'Reset defaults')[0].props.onClick();
+            await m1Wait(900);
+            tree = render136();
+            findNodes(tree, (n) => n.props && 'data-pharos-undo-reset' in n.props)[0].props.onClick();
+            await m1Wait(30);
+            m1a(reqs136.filter((x) => x.url.includes('/config/undo-reset') && x.method === 'POST').length === 1
+              && reqs136.filter((x) => x.url.includes('/pharos/api/config') && !x.url.includes('undo-reset') && x.method === 'GET').length >= 1,
+            `#136 网络异常后 undo-reset 返回 409 时自动 GET /config 对账（reqs=${JSON.stringify(reqs136.map((x) => `${x.method} ${x.url}`))}）`);
           } finally {
             if (state136[24]?.timer) { clearTimeout(state136[24].timer); state136[24].timer = null; }
             if (state136[24]) state136[24].unmounted = true;
