@@ -5197,8 +5197,11 @@ if (!m1Ready) {
             findNodes(tree, (n) => n.props && 'data-pharos-retry-save' in n.props)[0].props.onClick();
             await m1Wait(30);
             const puts136 = reqs136.filter((x) => x.url.includes('/pharos/api/config') && x.method === 'PUT');
-            m1a(puts136.length === 2 && puts136[0].body?.recordResetUndo === true && puts136[1].body?.recordResetUndo === true,
-              `#136 重置 PUT 失败后点重试保存仍携带 recordResetUndo:true（got=${JSON.stringify(puts136.map((p) => p.body?.recordResetUndo))}）`);
+            m1a(puts136.length === 2
+              && puts136[0].body?.recordResetUndo === true && puts136[1].body?.recordResetUndo === true
+              && typeof puts136[0].body?.resetUndoId === 'string' && puts136[0].body.resetUndoId.length > 0
+              && puts136[0].body.resetUndoId === puts136[1].body?.resetUndoId,
+              `#136 重置 PUT 失败后点重试保存仍携带 recordResetUndo:true 且复用同一 resetUndoId（got=${JSON.stringify(puts136.map((p) => ({ r: p.body?.recordResetUndo, id: p.body?.resetUndoId })))}）`);
 
             // (c) 重置 PUT 失败 → 直接点撤销重置走本地恢复，不发 POST /config/undo-reset
             putFail = true;

@@ -5184,9 +5184,33 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
     && webhook.validateWebhookIp('::ffff:127.0.0.1', { allowPrivate: true }).ok === true
     && webhook.validateWebhookIp('64:ff9b:1::10.0.0.1', { allowPrivate: true }).ok === true,
   '#139 allowPrivate=true 仍放行 ::1、::ffff:127.0.0.1 与合法私网 NAT64');
+  assert(webhook.validateWebhookIp('64:ff9b:1:a9fe::a00:1', { allowPrivate: true }).ok === false
+    && webhook.validateWebhookIp('64:ff9b:1:a9fe::808:808', { allowPrivate: true }).ok === false,
+  '#139 fail-closed 边界：共享 /48 中间位命中 169.254.0.0/16 的更具体 /96 前缀在 allowPrivate=true 下仍按安全优先拦截');
   assert(webhook.validateWebhookIp('93.184.216.34', { allowPrivate: false }).ok === true
     && webhook.validateWebhookIp('2606:2800:220:1:248:1893:25c8:1946', { allowPrivate: false }).ok === true,
   '#139 不误拦公网 IPv4 93.184.216.34 与公网 IPv6');
+}
+{
+  // #136: store.update 携带相同 resetUndoId 重试时不覆盖原始撤销快照，且不落盘 resetUndoId
+  const tmp136 = fs.mkdtempSync(path.join(os.tmpdir(), 'pharos-136-idemp-'));
+  const st136 = store.createStore(makeStubCtx(), { DSH_HOME: tmp136 });
+  try {
+    await st136.update({
+      apiToken: 'SECRET',
+      webhooks: [{ id: 'w136', channel: 'generic', url: 'https://example.com/hook', secret: 'WHSEC', enabled: true }],
+    });
+    await st136.update({ apiToken: '', webhooks: [], recordResetUndo: true, resetUndoId: 'rst-id-1' });
+    await st136.update({ apiToken: '', webhooks: [], recordResetUndo: true, resetUndoId: 'rst-id-1' });
+    const rawDisk = JSON.parse(fs.readFileSync(st136.getPath(), 'utf8'));
+    assert(!('resetUndoId' in rawDisk) && !('recordResetUndo' in rawDisk), '#136 磁盘 pharos.json 不持久化 resetUndoId/recordResetUndo');
+    const restored = await st136.undoReset();
+    assert(restored.apiToken === 'SECRET' && restored.webhooks?.[0]?.secret === 'WHSEC',
+      `#136 相同 resetUndoId 重试不覆盖原始撤销快照，undoReset 完整恢复密钥（tok=${restored.apiToken}, wh=${restored.webhooks?.length}）`);
+  } finally {
+    st136.dispose();
+    fs.rmSync(tmp136, { recursive: true, force: true });
+  }
 }
 {
   // #141: dingtalk 空/纯空白 sessionTitle 回退 'dsh-pharos'
