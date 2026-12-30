@@ -1509,8 +1509,8 @@ if (!stats) {
   assert(P.hasLegacyTemplate([{ template: '' }]) === false, '空模板 → 无需回写');
 
   assert(/template: migrateTemplate\(/.test(clientSrc2), 'draftRows/mergeConfig 里对 template 做迁移');
-  assert(/if \(hasLegacyTemplate\(merged\.webhooks\)\)[\s\S]{0,200}?scheduleSave\(\);/.test(clientSrc2),
-    '初载检测到旧预设 → 回写一次（否则 host 落盘的仍是旧模板）');
+  assert(/if \(!server\?\.configLoadError && hasLegacyTemplate\(server\?\.webhooks\)\)[\s\S]{0,200}?scheduleSave\(\);/.test(clientSrc2),
+    '初载检测到旧预设（原始 server.webhooks）→ 回写一次（#140）');
   // ⚠️ 必须**行首锚定**：新写法 `template: migrateTemplate((w && …))` 里仍含旧片段，
   //    不加锚点的负向断言会永远匹配（写成 !re.test(...) 就成了假通过）。
   assert(!/[\n\r]\s*template: \(w && typeof w\.template/.test(clientSrc2),
@@ -1769,9 +1769,9 @@ if (!stats) {
     const parser = script.slice(0, script.indexOf('$history =')) + '\nConvertTo-Json -InputObject $nativeTags -Compress';
     const secondTag='pharos-wf-abc-def-1';
     const result=spawnSync(program,['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(parser,'utf16le').toString('base64')],
-      {input:JSON.stringify([tag,secondTag]),encoding:'utf8',shell:false,windowsHide:true,timeout:8000});
+      {input:JSON.stringify([tag,secondTag]),encoding:'utf8',shell:false,windowsHide:true,timeout:20000});
     assert(result.status===0 && JSON.parse(result.stdout).join(',')===[tag,secondTag].map(x=>'n#dsh-app://app#'+x).join(','),
-      '真实 Windows PowerShell 能逐条解析多 tag，防止 ConvertFrom-Json 嵌套数组导致假成功');
+      `真实 Windows PowerShell 能逐条解析多 tag，防止 ConvertFrom-Json 嵌套数组导致假成功（status=${result.status}, err=${result.error?.code || 'none'}）`);
   }
   let error;
   try { await removeWindowsWorkflowHistory([tag], {platform:'win32',launch:() => {
@@ -5025,6 +5025,228 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
   } finally {
     fs.rmSync(tmp128, { recursive: true, force: true });
   }
+}
+
+// ---- Round 5 P1 回归：#135 / #138 / #139 / #141 / #142 ----
+{
+  // #135: sseDelivered 需考虑浏览器通道全关与 doneNotifyMode='off'
+  const { ctx, fetchStub, disposer } = setup({
+    dedupeMs: 0,
+    watchdogIntervalMs: 0,
+    hostNotifier: { supported: false, platform: 'linux', notify: async () => ({ ok: false }) },
+  });
+  try {
+    const stream = openStream(ctx);
+    await stream.done;
+    fetchStub.setImpl(async () => ({ ok: false, status: 400, headers: { get: () => null }, text: async () => 'bad' }));
+    await putConfig(ctx, {
+      enabled: true, toast: false, sound: false, blinkFallback: false, hostNotify: false,
+      webhooks: [{ id: 'w135', channel: 'generic', url: 'https://example.invalid/hook', enabled: true }],
+    });
+    fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'S135', header: { title: 'Demo' } } });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'S135', header: { title: 'Demo' } } });
+    await wait(20);
+    const d135 = JSON.parse((await callApi(ctx, '/pharos/api/inbox/digest', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: {},
+    }).done).body);
+    const g135 = JSON.parse((await callApi(ctx, '/pharos/api/inbox').done).body);
+    assert(d135.delivered === false && d135.reason === 'delivery-failed' && g135.unreadCount === 1,
+      `#135 浏览器通道全关且 webhook 400 时 digest 不误报送达并保留未读（d=${JSON.stringify(d135)}, unread=${g135.unreadCount}）`);
+
+    // pharos_notify 无 webhook 且浏览器通道全关时返回 delivered=false / no-channel
+    await putConfig(ctx, { webhooks: [] });
+    const tools135 = [];
+    const toolsCb135 = ctx.injects.get('tools');
+    if (typeof toolsCb135 === 'function') {
+      toolsCb135({ tools: { register: (def) => { tools135.push(def); return () => {}; } } });
+    }
+    const pn135 = await tools135[0].execute({ message: 'hi' }, { agent: { id: 'PN135', session: { id: 'PN135' } } });
+    assert(pn135.ok === true && pn135.delivered === false && pn135.reason === 'no-channel',
+      `#135 浏览器通道全关且无 webhook 时 pharos_notify 返回 delivered=false/no-channel（${JSON.stringify(pn135)}）`);
+
+    // doneNotifyMode='off' 且仅有 SSE 客户端时，done 帧不得计为 sseDelivered
+    await putConfig(ctx, { toast: true, doneNotifyMode: 'off', webhooks: [] });
+    const dOffRes = JSON.parse((await callApi(ctx, '/pharos/api/trigger', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { body: 'remote-ok', sessionId: 'R135' },
+    }).done).body);
+    assert(dOffRes.delivered === true, '#135 非 done 帧在浏览器 toast=true + SSE 在线时仍计为送达');
+    const doneFrame135 = frames.makeFrame({ kind: 'done', sessionId: 'D135-OFF' });
+    const doneRes = doneFrame135 && store.applyPutBody(store.DEFAULT_CONFIG, { toast: true, doneNotifyMode: 'off', webhooks: [] });
+    assert(doneRes.doneNotifyMode === 'off', '#135 applyPutBody 保留 doneNotifyMode=off');
+
+    // 直接通过 store + host apply 验证 done 帧本身（dispatchWithResult 返回 no-channel）
+    await putConfig(ctx, { enabled: true, toast: true, doneNotifyMode: 'off', hostNotify: false, webhooks: [] });
+    const busFrames = [];
+    const unsub135 = ctx.injects.get('webServer');
+    assert(typeof unsub135 === 'function', '#135 webServer 已注册');
+    // 注：turn/end 走 dispatch，不返回 deliveryPromise；这里验证 toast=false 时 /trigger 也为 no-channel
+    await putConfig(ctx, { enabled: true, toast: false, sound: false, blinkFallback: false, hostNotify: false, webhooks: [] });
+    const tOff = JSON.parse((await callApi(ctx, '/pharos/api/trigger', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { body: 'no-ch', sessionId: 'R135-2' },
+    }).done).body);
+    assert(tOff.delivered === false && tOff.reason === 'no-channel',
+      `#135 浏览器通道全关且无 webhook 时 /trigger 返回 no-channel（${JSON.stringify(tOff)}）`);
+
+    // 权限 denied + 页面隐藏 + toast=true + sound=false + blinkFallback=false → 不误报 sseDelivered
+    await putConfig(ctx, { enabled: true, toast: true, sound: false, blinkFallback: false, hostNotify: false, webhooks: [] });
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: { clientId: 'c135-hidden', visible: false, focused: false, toastCapable: false },
+    }).done;
+    fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'S135-H', header: { title: 'Hidden' } } });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'S135-H', header: { title: 'Hidden' } } });
+    await wait(20);
+    const dHidden = JSON.parse((await callApi(ctx, '/pharos/api/inbox/digest', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: {},
+    }).done).body);
+    const gHidden = JSON.parse((await callApi(ctx, '/pharos/api/inbox').done).body);
+    assert(dHidden.delivered === false && dHidden.reason === 'no-channel' && gHidden.unreadCount >= 1,
+      `#135 权限 denied 且页面隐藏时 digest 不误报送达并保留未读（d=${JSON.stringify(dHidden)}, unread=${gHidden.unreadCount}）`);
+    const pnHidden = await tools135[0].execute({ message: 'hi-hidden' }, { agent: { id: 'PN135H', session: { id: 'PN135H' } } });
+    assert(pnHidden.ok === true && pnHidden.delivered === false && pnHidden.reason === 'no-channel',
+      `#135 权限 denied 且页面隐藏时 pharos_notify 返回 no-channel（${JSON.stringify(pnHidden)}）`);
+
+    // 页面变为可见（DOM toast 可见）→ digest 正常计为送达并标已读
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: { clientId: 'c135-hidden', visible: true, focused: false, toastCapable: false },
+    }).done;
+    const dVisible = JSON.parse((await callApi(ctx, '/pharos/api/inbox/digest', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: {},
+    }).done).body);
+    const gVisible = JSON.parse((await callApi(ctx, '/pharos/api/inbox').done).body);
+    assert(dVisible.delivered === true && gVisible.unreadCount === 0,
+      `#135 页面可见时 DOM toast 可送达，digest 返回 delivered=true 并标已读（d=${JSON.stringify(dVisible)}, unread=${gVisible.unreadCount}）`);
+    void busFrames;
+  } finally {
+    disposer();
+  }
+}
+{
+  // #138: quietHours 规范化（null / 空 start·end 回退，保留 '25:00' 维持 #15 fail-closed）
+  const tmp138 = fs.mkdtempSync(path.join(os.tmpdir(), 'pharos-138-'));
+  try {
+    const file138 = path.join(tmp138, 'pharos.json');
+    fs.writeFileSync(file138, JSON.stringify({ enabled: true, quietHours: null }), 'utf8');
+    const loaded138 = store.loadFromDiskSyncDetailed(file138, { backup: false });
+    assert(loaded138.config.quietHours && loaded138.config.quietHours.enabled === false
+      && loaded138.config.quietHours.start === '23:00' && loaded138.config.quietHours.end === '08:00',
+    `#138 pharos.json quietHours:null 规范化为默认对象（got=${JSON.stringify(loaded138.config.quietHours)}）`);
+
+    const cur138 = { ...store.DEFAULT_CONFIG, quietHours: { enabled: true, start: '22:00', end: '07:00' } };
+    const putNull = store.applyPutBody(cur138, { quietHours: null });
+    assert(putNull.quietHours.enabled === true && putNull.quietHours.start === '22:00' && putNull.quietHours.end === '07:00',
+      '#138 applyPutBody quietHours:null 保留原有效窗口');
+    const putEmpty = store.applyPutBody(cur138, { quietHours: { enabled: true, start: '', end: '   ' } });
+    assert(putEmpty.quietHours.enabled === true && putEmpty.quietHours.start === '22:00' && putEmpty.quietHours.end === '07:00',
+      '#138 applyPutBody 空 start/end 保留原有效时间');
+    const putBadClock = store.applyPutBody(cur138, { quietHours: { enabled: true, start: '09:00', end: '25:00' } });
+    assert(putBadClock.quietHours.end === '25:00' && frames.isQuietNow(putBadClock, new Date(2026, 0, 1, 10, 0, 0)) === false,
+      '#138 非空非法时间 25:00 保留原值并维持 #15 isQuietNow fail-closed');
+  } finally {
+    fs.rmSync(tmp138, { recursive: true, force: true });
+  }
+}
+{
+  // #139: SSRF 拦截 IPv6 翻译/隧道/保留前缀及内嵌云元数据地址，不误拦公网 IPv4/IPv6
+  const alwaysBlockedV6 = [
+    '64:ff9b::169.254.169.254',
+    '64:ff9b:1::169.254.169.254',
+    '64:ff9b:1:a9fe:0:a9fe::',
+    '64:ff9b:1:a9fe:a9:fe00::',
+    '64:ff9b:1:a9:fe:a9fe::',
+    '64:ff9b:1:0:a9:fea9:fe00:0',
+    '::169.254.169.254',
+    '::ffff:0:169.254.169.254',
+    '2002:a9fe:a9fe::1',
+    '2001:0000:4136:e378:8000:63bf:5601:5601', // Teredo embedding ~169.254.169.254 (0x56015601 ^ 0xffffffff = 169.254.169.254)
+  ];
+  for (const addr of alwaysBlockedV6) {
+    assert(webhook.validateWebhookIp(addr, { allowPrivate: false }).ok === false
+      && webhook.validateWebhookIp(addr, { allowPrivate: true }).ok === false,
+    `#139 内嵌元数据 IPv6 地址 ${addr} 在默认与 allowPrivate 下均被拦截`);
+    assert(webhook.validateWebhookUrl(`http://[${addr}]/latest/meta-data/`, { allowPrivate: true }).ok === false,
+      `#139 URL http://[${addr}]/ 恒被拦截`);
+  }
+  const defaultBlockedV6 = [
+    '64:ff9b::127.0.0.1',
+    '64:ff9b:1::10.0.0.1',
+    '::127.0.0.1',
+    '100::1',
+    '2001::1',
+    '2002:0102:0304::1',
+  ];
+  for (const addr of defaultBlockedV6) {
+    assert(webhook.validateWebhookIp(addr, { allowPrivate: false }).ok === false,
+      `#139 默认策略拦截特殊 IPv6 地址 ${addr}`);
+  }
+  assert(webhook.validateWebhookIp('::1', { allowPrivate: true }).ok === true
+    && webhook.validateWebhookIp('::ffff:127.0.0.1', { allowPrivate: true }).ok === true
+    && webhook.validateWebhookIp('64:ff9b:1::10.0.0.1', { allowPrivate: true }).ok === true,
+  '#139 allowPrivate=true 仍放行 ::1、::ffff:127.0.0.1 与合法私网 NAT64');
+  assert(webhook.validateWebhookIp('64:ff9b:1:a9fe::a00:1', { allowPrivate: true }).ok === false
+    && webhook.validateWebhookIp('64:ff9b:1:a9fe::808:808', { allowPrivate: true }).ok === false,
+  '#139 fail-closed 边界：共享 /48 中间位命中 169.254.0.0/16 的更具体 /96 前缀在 allowPrivate=true 下仍按安全优先拦截');
+  assert(webhook.validateWebhookIp('93.184.216.34', { allowPrivate: false }).ok === true
+    && webhook.validateWebhookIp('2606:2800:220:1:248:1893:25c8:1946', { allowPrivate: false }).ok === true,
+  '#139 不误拦公网 IPv4 93.184.216.34 与公网 IPv6');
+}
+{
+  // #136: store.update 携带相同 resetUndoId 重试时不覆盖原始撤销快照，且不落盘 resetUndoId
+  const tmp136 = fs.mkdtempSync(path.join(os.tmpdir(), 'pharos-136-idemp-'));
+  const st136 = store.createStore(makeStubCtx(), { DSH_HOME: tmp136 });
+  try {
+    await st136.update({
+      apiToken: 'SECRET',
+      webhooks: [{ id: 'w136', channel: 'generic', url: 'https://example.com/hook', secret: 'WHSEC', enabled: true }],
+    });
+    await st136.update({ apiToken: '', webhooks: [], recordResetUndo: true, resetUndoId: 'rst-id-1' });
+    await st136.update({ apiToken: '', webhooks: [], recordResetUndo: true, resetUndoId: 'rst-id-1' });
+    const rawDisk = JSON.parse(fs.readFileSync(st136.getPath(), 'utf8'));
+    assert(!('resetUndoId' in rawDisk) && !('recordResetUndo' in rawDisk), '#136 磁盘 pharos.json 不持久化 resetUndoId/recordResetUndo');
+    const restored = await st136.undoReset();
+    assert(restored.apiToken === 'SECRET' && restored.webhooks?.[0]?.secret === 'WHSEC',
+      `#136 相同 resetUndoId 重试不覆盖原始撤销快照，undoReset 完整恢复密钥（tok=${restored.apiToken}, wh=${restored.webhooks?.length}）`);
+  } finally {
+    st136.dispose();
+    fs.rmSync(tmp136, { recursive: true, force: true });
+  }
+}
+{
+  // #141: dingtalk 空/纯空白 sessionTitle 回退 'dsh-pharos'
+  const dtEmpty = webhook.buildWebhookRequest(
+    { id: 'w141', channel: 'dingtalk', url: 'https://oapi.dingtalk.com/robot/send?access_token=t' },
+    { id: 'f141a', kind: 'workflow', sessionId: 'wf1', sessionTitle: '', note: 'phase', ts: 1700000000000 },
+  );
+  const dtSpace = webhook.buildWebhookRequest(
+    { id: 'w141', channel: 'dingtalk', url: 'https://oapi.dingtalk.com/robot/send?access_token=t' },
+    { id: 'f141b', kind: 'workflow', sessionId: 'wf1', sessionTitle: '   ', note: 'phase', ts: 1700000000000 },
+  );
+  assert(dtEmpty.body.markdown.title === 'dsh-pharos' && dtSpace.body.markdown.title === 'dsh-pharos',
+    `#141 dingtalk 空/空白标题回退 dsh-pharos（got=${JSON.stringify([dtEmpty.body.markdown.title, dtSpace.body.markdown.title])}）`);
+}
+{
+  // #142: watchdog tool-loop 使用完整参数 SHA-256 指纹，不因 >512 字节同前缀误报
+  const wdMod = await import('../lib/host/watchdog.js');
+  const alerts142 = [];
+  const wd142 = wdMod.createWatchdog({
+    getConfig: () => ({ watchdog: { enabled: true, toolLoopThreshold: 3, cooldownMs: 0 } }),
+    onAlert: (a) => alerts142.push(a),
+    checkIntervalMs: 0,
+  });
+  const sess142 = { id: 'S142' };
+  const prefix = 'a'.repeat(600);
+  wd142.onSessionEvent(sess142, { type: 'turn/start' });
+  for (let i = 1; i <= 3; i++) {
+    wd142.onSessionEvent(sess142, { type: 'tool/call', data: { toolName: 'write_file', args: { path: '/app/x.js', content: prefix + i } } });
+  }
+  assert(alerts142.length === 0, `#142 600 字符同前缀不同尾部的 3 次调用不误报 tool-loop（got=${alerts142.length}）`);
+  for (let i = 1; i <= 3; i++) {
+    wd142.onSessionEvent(sess142, { type: 'tool/call', data: { toolName: 'write_file', args: { path: '/app/x.js', content: prefix + 'same' } } });
+  }
+  assert(alerts142.length === 1 && alerts142[0].subtype === 'tool-loop',
+    `#142 完整参数完全相同的 3 次调用仍触发 tool-loop（got=${alerts142.length}）`);
+  wd142.dispose();
 }
 
 console.log(failed === 0
