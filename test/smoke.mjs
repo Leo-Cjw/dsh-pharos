@@ -3462,7 +3462,7 @@ if (!m1Ready) {
         const busyTree = renderWithState({ 0: baseCfg, 1: [], 2: 'ok', 14: [], 20: 'ok', 21: true });
         const inboxCard = findAll(busyTree, (n) => n.props && n.props['data-pharos-section'] === 'inbox')[0];
         const inboxBtns = findAll(inboxCard, (n) => n.type === 'button');
-        m1a(inboxBtns.length === 4 && inboxBtns.every((b) => b.props.disabled === true),
+        m1a(inboxBtns.length === 5 && inboxBtns.every((b) => b.props.disabled === true),
           '#85 inboxBusy=true 时收件箱操作按钮全部禁用');
 
         // #92: Slack / Discord 默认模板不含 ### / **，且 Discord 隐藏 Secret 输入框
@@ -5447,6 +5447,167 @@ if (!m1Ready) {
             viewSandbox.localStorage = origStorage140;
           }
         }
+
+// ---- v1.0 PR2: 设置页 2.0 UI (#113 / #114 / #115 / #116 / #118 / #119 / #144) ----
+{
+  const origUseState = reactMock.useState;
+  const origUseEffect = reactMock.useEffect;
+  const origUseRef = reactMock.useRef;
+  try {
+    const dc = internals.defaultConfig();
+    const renderView = (overrides = {}) => {
+      let idx = 0;
+      const setters = {};
+      const stateMap = {
+        0: { ...dc, language: 'en' },
+        1: [],
+        2: 'ok',
+        3: { text: '', kind: '' },
+        4: false,
+        5: [],
+        6: 'keep',
+        7: '',
+        8: [],
+        9: null,
+        10: 'granted',
+        11: false,
+        12: false,
+        13: 'linux',
+        14: [],
+        15: 0,
+        16: {},
+        17: {},
+        18: null,
+        19: null,
+        20: 'ok',
+        21: false,
+        22: 0,
+        23: false,
+        24: {
+          timer: null, dirty: false, unmounted: false, latest: null,
+          editSeq: 0, saveSeq: 0, pendingResetUndo: false, inReset: false,
+          resetPutInFlight: false, resetPutSeq: 0, resetPutUncertain: false, resetUndoId: '', undoInFlight: false, undoSeq: 0,
+          tokenDraftFocused: false, focusedSecretKey: null,
+        },
+        25: 'all', // activeTab
+        26: false, // inboxUnreadOnly
+        27: '',    // inboxKind
+        28: '',    // inboxQuery
+        29: false, // snoozeBusy
+        30: {},    // sessionOverridesMap
+        31: null,  // remoteConfigConflict
+        ...overrides,
+      };
+      reactMock.useState = (init) => {
+        const i = idx++;
+        const val = Object.prototype.hasOwnProperty.call(stateMap, i)
+          ? stateMap[i]
+          : (typeof init === 'function' ? init() : init);
+        const set = (next) => {
+          stateMap[i] = typeof next === 'function' ? next(stateMap[i]) : next;
+          setters[i] = stateMap[i];
+        };
+        return [val, set];
+      };
+      reactMock.useEffect = () => {};
+      reactMock.useRef = (init) => ({ current: init });
+      const tree = internals.PharosSettingsView();
+      return { tree, stateMap, setters };
+    };
+
+    // #113: 可读时间换算、jobEvents 重启提示、免打扰当前状态、Quick Snooze 按钮、Watchdog 折叠与 #119 字段
+    const v1 = renderView();
+    const msHints = findNodes(v1.tree, (n) => n.props && 'data-pharos-ms-hint' in n.props);
+    m1a(msHints.length >= 3, `#113 时间阈值展示可读换算 hint（count=${msHints.length}）`);
+    m1a(findNodes(v1.tree, (n) => n.props && 'data-pharos-job-restart-hint' in n.props).length === 1,
+      '#113 jobEvents 显示重启生效提示');
+    m1a(findNodes(v1.tree, (n) => n.props && n.props['data-pharos-quiet-state'] === 'inactive').length === 1,
+      '#113 未静音时显示 quiet-state=inactive');
+    m1a(findNodes(v1.tree, (n) => n.props && 'data-pharos-snooze-ms' in n.props).length === 4,
+      '#116 Quick Snooze 展示 4 档快捷按钮');
+    m1a(findNodes(v1.tree, (n) => n.props && 'data-pharos-wd-collapsed' in n.props).length === 1,
+      '#113 Watchdog 关闭时折叠阈值区');
+
+    // snooze 激活态
+    const vSnoozed = renderView({ 0: { ...dc, language: 'en', snoozeUntil: Date.now() + 600000 } });
+    m1a(findNodes(vSnoozed.tree, (n) => n.props && n.props['data-pharos-quiet-state'] === 'snoozed').length === 1,
+      '#116 snoozeUntil 激活时徽标显示 snoozed');
+    m1a(findNodes(vSnoozed.tree, (n) => n.props && 'data-pharos-snooze-clear' in n.props).length === 1,
+      '#116 snoozeUntil 激活时显示取消静音按钮');
+
+    // Watchdog 开启时展开并含 #119 预算字段
+    const vWd = renderView({ 0: { ...dc, language: 'en', watchdog: { ...dc.watchdog, enabled: true, maxTurnTokens: 50000, maxTurnDurationMs: 120000 } } });
+    m1a(findNodes(vWd.tree, (n) => n.props && n.props['data-pharos-field'] === 'watchdog.maxTurnTokens').length === 1,
+      '#119 Watchdog 开启时显示 maxTurnTokens');
+    m1a(findNodes(vWd.tree, (n) => n.props && n.props['data-pharos-field'] === 'watchdog.maxTurnDurationMs').length === 1,
+      '#119 Watchdog 开启时显示 maxTurnDurationMs');
+
+    // #113 分组 tab 过滤
+    const vInboxTab = renderView({ 25: 'inbox' });
+    m1a(findNodes(vInboxTab.tree, (n) => n.props && n.props['data-pharos-section'] === 'inbox').length === 1
+      && findNodes(vInboxTab.tree, (n) => n.props && n.props['data-pharos-section'] === 'watchdog').length === 0,
+      '#113 切换至 inbox tab 仅渲染收件箱卡片');
+
+    // #114 路由规则上移/下移与空条件警告
+    const vRules = renderView({
+      0: {
+        ...dc, language: 'en',
+        routingRules: [
+          { id: 'rA', name: 'A', enabled: true, cwdPattern: '', keyword: '', events: [], action: 'mute', webhookIds: [] },
+          { id: 'rB', name: 'B', enabled: true, cwdPattern: '/app', keyword: '', events: [], action: 'allow', webhookIds: [] },
+        ],
+      },
+    });
+    const upA = findNodes(vRules.tree, (n) => n.props && n.props['data-pharos-rule-up'] === 'rA')[0];
+    const downB = findNodes(vRules.tree, (n) => n.props && n.props['data-pharos-rule-down'] === 'rB')[0];
+    const downA = findNodes(vRules.tree, (n) => n.props && n.props['data-pharos-rule-down'] === 'rA')[0];
+    m1a(upA?.props?.disabled === true && downB?.props?.disabled === true && downA?.props?.disabled === false,
+      '#114 路由规则首尾上移/下移按钮禁用正确');
+    downA.props.onClick();
+    m1a(vRules.stateMap[0].routingRules.map((r) => r.id).join(',') === 'rB,rA',
+      '#114 点击下移正确重排路由规则');
+    m1a(findNodes(vRules.tree, (n) => n.props && n.props['data-pharos-rule-empty-warn'] === 'rA').length === 1,
+      '#114 空条件路由规则展示内联警告');
+
+    // #144 Escalation Policy 卡片
+    const vEsc = renderView({ 0: { ...dc, language: 'en', escalation: { ...dc.escalation, enabled: true, delayMs: 120000 } } });
+    m1a(findNodes(vEsc.tree, (n) => n.props && n.props['data-pharos-section'] === 'escalation').length === 1
+      && findNodes(vEsc.tree, (n) => n.props && n.props['data-pharos-field'] === 'escalation.delayMs').length === 1,
+      '#144 Escalation 卡片开启时展示超时配置');
+
+    // #115 收件箱筛选器、severity 样式、静默原因本地化、#118 watch/mute 按钮与多标签冲突横幅
+    const vInbox = renderView({
+      14: [
+        { id: 'in1', kind: 'error', severity: 'error', sessionId: 'S1', sessionTitle: 'ErrSess', note: 'boom', ts: Date.now(), suppressedReason: 'snooze', read: false },
+      ],
+      15: 1, 22: 1,
+      30: { S1: { mode: 'watch' } },
+      31: { ...dc, language: 'en', volume: 0.9 },
+    });
+    m1a(findNodes(vInbox.tree, (n) => n.props && 'data-pharos-inbox-filters' in n.props).length === 1,
+      '#115 收件箱展示筛选工具栏');
+    const itemNode = findNodes(vInbox.tree, (n) => n.props && n.props['data-pharos-inbox-item'] === 'in1')[0];
+    m1a(itemNode?.props?.['data-pharos-severity'] === 'error' && String(itemNode?.props?.className || '').includes('sev-error'),
+      '#115 收件箱条目按 severity=error 着色');
+    const reasonNode = findNodes(vInbox.tree, (n) => n.props && n.props['data-pharos-suppressed-reason'] === 'snooze')[0];
+    m1a(collectNodeText(reasonNode).includes('Quick snooze'),
+      '#115 收件箱抑制原因本地化显示（snooze -> Quick snooze）');
+    m1a(findNodes(vInbox.tree, (n) => n.props && n.props['data-pharos-session-watch'] === 'S1').length === 1
+      && findNodes(vInbox.tree, (n) => n.props && n.props['data-pharos-session-mute'] === 'S1').length === 1,
+      '#118 收件箱可导航条目展示 Watch/Mute 按钮');
+    m1a(findNodes(vInbox.tree, (n) => n.props && 'data-pharos-config-conflict' in n.props).length === 1,
+      '#115 存在未保存编辑且收到远端更新时显示冲突横幅');
+    const applyBtn = findNodes(vInbox.tree, (n) => n.props && 'data-pharos-apply-remote' in n.props)[0];
+    applyBtn.props.onClick();
+    m1a(vInbox.stateMap[0].volume === 0.9 && vInbox.stateMap[31] === null,
+      '#115 点击加载最新配置应用远端快照并清除冲突横幅');
+  } finally {
+    reactMock.useState = origUseState;
+    reactMock.useEffect = origUseEffect;
+    reactMock.useRef = origUseRef;
+  }
+}
+
       }
     }
   }
