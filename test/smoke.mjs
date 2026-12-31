@@ -5452,6 +5452,109 @@ if (!m1Ready) {
   }
 }
 
+// ---- v1.0 PR1: #116 snoozeUntil / #115 config SSE / #118 watch & mute / #144 openSession ack ----
+{
+  const fetchCalls = [];
+  const r = m1Reload({ bag: { pageFocus: false } });
+  const cfgEvents = [];
+  const ovEvents = [];
+  const onCfg = (ev) => cfgEvents.push(ev.detail);
+  const onOv = (ev) => ovEvents.push(ev.detail);
+  r.context.document.addEventListener('pharos:config-update', onCfg);
+  r.context.document.addEventListener('pharos:session-overrides-update', onOv);
+  r.context.fetch = async (url, init) => {
+    fetchCalls.push({ url: String(url), method: init?.method || 'GET', body: init?.body ? JSON.parse(init.body) : null });
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const d = m1Apply(r, { extraRows: { S1: { id: 'S1', displayTitle: 'Task 1' }, S2: { id: 'S2', displayTitle: 'Task 2' } } });
+  const es = r.ES.instances.at(-1);
+  await m1Wait();
+  try {
+    // #115 SSE config 帧同步配置并派发 pharos:config-update
+    const futureSnooze = Date.now() + 120000;
+    es.dispatch({ kind: 'config', silent: true, config: { enabled: true, toast: true, snoozeUntil: futureSnooze, escalation: { enabled: true, delayMs: 60000, events: ['error'], webhookIds: [], skipImmediateWebhooks: true } } }, 'pharos');
+    m1a(r.context.window.__dshPharos.config().snoozeUntil === futureSnooze, '#115 SSE config 帧同步 snoozeUntil');
+    m1a(cfgEvents.length >= 1 && cfgEvents.at(-1).snoozeUntil === futureSnooze, '#115 SSE config 帧派发 pharos:config-update');
+
+    // #116 quietHoursActive 在 snoozeUntil 未过期时拦截普通帧
+    const beforeNotifs = r.bag.notifications.length;
+    es.dispatch(m1Frame('error', 'S1', 'snoozed', { dedupeKey: 'err:snz1' }), 'pharos');
+    m1a(r.bag.notifications.length === beforeNotifs, '#116 snoozeUntil 生效时前端抑制 error 弹窗');
+
+    // #118 watchSession 绕过 snoozeUntil
+    r.context.window.__dshPharos.watchSession('S1');
+    m1a(r.context.window.__dshPharos.sessionOverrides().S1?.mode === 'watch', '#118 watchSession 更新本地覆盖');
+    m1a(ovEvents.length >= 1, '#118 watchSession 派发 pharos:session-overrides-update');
+    m1a(fetchCalls.some((c) => c.url.endsWith('/pharos/api/session-override') && c.body?.sessionId === 'S1' && c.body?.mode === 'watch'),
+      '#118 watchSession 在线时同步 POST /pharos/api/session-override');
+    es.dispatch(m1Frame('error', 'S1', 'watched', { dedupeKey: 'err:wtc1' }), 'pharos');
+    m1a(r.bag.notifications.length === beforeNotifs + 1, '#118 watchSession 绕过 snoozeUntil 弹出提醒');
+
+    // #118 muteSession 抑制提醒，clearSessionOverride 清除
+    es.dispatch({ kind: 'config', silent: true, config: { snoozeUntil: 0 } }, 'pharos');
+    r.context.window.__dshPharos.muteSession('S2');
+    es.dispatch(m1Frame('error', 'S2', 'muted', { dedupeKey: 'err:mte1' }), 'pharos');
+    m1a(r.bag.notifications.length === beforeNotifs + 1, '#118 muteSession 抑制 error 弹窗');
+    r.context.window.__dshPharos.clearSessionOverride('S2');
+    m1a(!r.context.window.__dshPharos.sessionOverrides().S2, '#118 clearSessionOverride 移除覆盖');
+
+    // #144 openSession 在 escalation.enabled=true 且 server 配置时发送 escalation/ack
+    r.context.window.__dshPharos.openSession('S1');
+    await m1Wait();
+    m1a(fetchCalls.some((c) => c.url.endsWith('/pharos/api/escalation/ack') && c.body?.sessionId === 'S1'),
+      '#144 openSession 发送 POST /pharos/api/escalation/ack');
+  } finally {
+    d.teardown();
+  }
+}
+
+// ---- PR#145 复审回归：#118 mute 拦截 re-alert、postSessionOverride 失败回滚、#115 storage & 设置页 sync ----
+{
+  const r = m1Reload({ bag: { pageFocus: false } });
+  const cfgEvents = [];
+  r.context.document.addEventListener('pharos:config-update', (ev) => cfgEvents.push(ev.detail));
+  let overrideStatus = 500;
+  r.context.fetch = async (url, init) => {
+    if (String(url).endsWith('/pharos/api/session-override')) {
+      return { ok: overrideStatus < 400, status: overrideStatus, json: async () => ({ ok: overrideStatus < 400 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const d = m1Apply(r, { extraRows: { S1: { id: 'S1', displayTitle: 'Task 1' } } });
+  const es = r.ES.instances.at(-1);
+  await m1Wait();
+  try {
+    // 置为 server 配置源
+    es.dispatch({ kind: 'config', silent: true, config: { enabled: true, toast: true, reAlertMs: 30, snoozeUntil: 0 } }, 'pharos');
+    m1a(cfgEvents.length >= 1 && cfgEvents.at(-1).enabled === true && cfgEvents.at(-1).snoozeUntil === 0,
+      'PR#145 #115 pharos:config-update detail 包含完整配置');
+
+    // postSessionOverride 服务端 500 时回滚
+    overrideStatus = 500;
+    r.context.window.__dshPharos.muteSession('S1');
+    await m1Wait(30);
+    m1a(!r.context.window.__dshPharos.sessionOverrides().S1,
+      'PR#145 #118 postSessionOverride HTTP 500 回滚本地覆盖');
+
+    // mute 拦截已排队的 re-alert
+    overrideStatus = 200;
+    const beforeReAlert = r.bag.notifications.length;
+    d.status.set('S1', { running: true, pendingInteraction: { id: 'p1', kind: 'approval', toolName: 'bash' }, completionUnread: false });
+    d.tick();
+    await m1Wait(5);
+    r.context.window.__dshPharos.muteSession('S1');
+    await m1Wait(60);
+    m1a(r.bag.notifications.length <= beforeReAlert + 1,
+      `PR#145 #118 mute 后已排队 re-alert 不再弹出（delta=${r.bag.notifications.length - beforeReAlert}）`);
+
+    // 长度 > 128 拒绝本地写入
+    m1a(r.context.window.__dshPharos.muteSession('x'.repeat(129)) === false,
+      'PR#145 #118 sessionId 超过 128 字符被拒绝');
+  } finally {
+    d.teardown();
+  }
+}
+
 console.log(failed + m1Failed === 0
   ? `\n全部断言通过（v0.3 ${notifications.length} 条通知 / audioCtx ${audioCtxCreated}；M1 ${m1Passed} 项）`
   : `\n${failed} 项失败（v0.3）+ ${m1Failed} 项失败（M1）`);

@@ -158,6 +158,7 @@ function setup({ dedupeMs, accountAlertCooldownMs, watchdogIntervalMs, hostNotif
   // 隔离：每个测试独立 store，落盘文件一律重置（避免前段配置——quietHours/apiToken/
   // jobEvents——泄漏到后段）
   try { fs.rmSync(path.join(profileDir, 'pharos.json'), { force: true }); } catch { /* */ }
+  try { fs.rmSync(path.join(profileDir, 'pharos-inbox.json'), { force: true }); } catch { /* */ }
   // M2.5：config 预置 —— 必须在 apply() **之前**写盘，因为 workflowEvents 等开关是
   // 「启动时读配置决定是否订阅」（订阅门），apply 后再改不生效。
   if (config && typeof config === 'object') {
@@ -284,7 +285,7 @@ if (frames && typeof frames.mapTurnEndReason === 'function') {
   const before = res.chunks.length;
   fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'S1', header: {} } });
   await wait(60);
-  const frames_ = sseFrames(res);
+  const frames_ = sseFrames(res).filter((f) => f.kind !== 'config');
   assert(frames_.length === 1, 'completed turn/end 产出 1 帧（未去重跳过）');
   const f = frames_[0];
   assert(f && f.kind === 'done', 'kind=done');
@@ -5247,6 +5248,523 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
   assert(alerts142.length === 1 && alerts142[0].subtype === 'tool-loop',
     `#142 完整参数完全相同的 3 次调用仍触发 tool-loop（got=${alerts142.length}）`);
   wd142.dispose();
+}
+
+// ---- v1.0 PR1: #117 持久化收件箱 ----
+{
+  const { createInbox } = await import('../lib/host/inbox.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pharos-inbox-117-'));
+  const inboxFile = path.join(tmpDir, 'pharos-inbox.json');
+  try {
+    const b1 = createInbox({ maxSize: 10, persistPath: inboxFile, flushDelayMs: 5000 });
+    b1.record({ id: 'i1', kind: 'done', sessionId: 'S1', sessionTitle: 'Deploy', note: 'all green', ts: 100 });
+    b1.record({ id: 'i2', kind: 'error', sessionId: 'S2', sessionTitle: 'Build', note: 'oom killed', ts: 200 });
+    b1.dispose(); // 同步刷盘
+    assert(fs.existsSync(inboxFile), '#117 dispose() 将脏数据刷盘');
+
+    const b2 = createInbox({ maxSize: 10, persistPath: inboxFile });
+    const listAll = b2.list();
+    assert(listAll.total === 2 && listAll.items[0].id === 'i2', '#117 重启后恢复收件箱条目与顺序');
+    assert(b2.list({ kind: 'error' }).items.map((x) => x.id).join(',') === 'i2', '#117 list kind 过滤');
+    assert(b2.list({ q: 'deploy' }).items.map((x) => x.id).join(',') === 'i1', '#117 list q 关键词过滤（大小写不敏感）');
+    b2.dispose();
+
+    const logs = [];
+    fs.writeFileSync(inboxFile, '{not-valid-json', 'utf8');
+    const b3 = createInbox({ maxSize: 10, persistPath: inboxFile, log: (m) => logs.push(m) });
+    assert(b3.list().total === 0 && logs.length === 1, '#117 损坏 JSON 降级为空并记录日志');
+    b3.dispose();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // GET /inbox?kind=&q=
+  const { ctx, disposer } = setup();
+  try {
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'SK1', header: {}, events: [{ type: 'session/title', data: { title: 'Alpha Task' } }] } });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'boom-beta' } }, session: { id: 'SK2', header: {}, events: [{ type: 'session/title', data: { title: 'Beta Task' } }] } });
+    await wait(40);
+    const byKind = JSON.parse((await callApi(ctx, '/pharos/api/inbox?kind=error').done).body);
+    assert(byKind.total === 1 && byKind.items[0].sessionId === 'SK2', '#117 GET /inbox?kind= 过滤');
+    const byQ = JSON.parse((await callApi(ctx, '/pharos/api/inbox?q=alpha').done).body);
+    assert(byQ.total === 1 && byQ.items[0].sessionId === 'SK1', '#117 GET /inbox?q= 过滤');
+  } finally { disposer(); }
+}
+
+// ---- v1.0 PR1: #116 Quick Snooze & #115 config SSE 广播 ----
+{
+  const { ctx, fetchStub, disposer } = setup({
+    config: { enabled: true, awayDigest: true, webhooks: [{ id: 'w1', url: 'https://example.com/hook', channel: 'generic', enabled: true, events: ['done', 'remote'] }] },
+  });
+  fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+  try {
+    const { res, done } = openStream(ctx);
+    await done;
+    const s1 = await callApi(ctx, '/pharos/api/snooze', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { durationMs: 60000 },
+    }).done;
+    const s1Body = JSON.parse(s1.body);
+    assert(s1.state.status === 200 && s1Body.ok === true && s1Body.active === true && s1Body.snoozeUntil > Date.now(),
+      `#116 POST /snooze 设置 durationMs 生效（${s1.body}）`);
+    await wait(30);
+    const cfgFrames = sseFrames(res).filter((f) => f.kind === 'config');
+    assert(cfgFrames.length >= 1 && cfgFrames[cfgFrames.length - 1].config?.snoozeUntil === s1Body.snoozeUntil,
+      '#115 /snooze 广播静默 config SSE 帧');
+
+    // snooze 期间完成事件被抑制，理由为 snooze，不发 webhook
+    const beforeWh = fetchStub.calls.length;
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'SNZ1', header: { title: 'Quiet Job' } } });
+    await wait(50);
+    assert(fetchStub.calls.length === beforeWh, '#116 snooze 期间不外发 webhook');
+    const inb = JSON.parse((await callApi(ctx, '/pharos/api/inbox').done).body);
+    assert(inb.items.some((it) => it.sessionId === 'SNZ1' && it.suppressedReason === 'snooze'),
+      `#116 snooze 抑制记录 suppressedReason=snooze（items=${JSON.stringify(inb.items.map((x) => [x.sessionId, x.suppressedReason]))}）`);
+
+    // 取消静音并触发摘要
+    const s2 = await callApi(ctx, '/pharos/api/snooze', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { durationMs: 0, digest: true },
+    }).done;
+    const s2Body = JSON.parse(s2.body);
+    assert(s2.state.status === 200 && s2Body.active === false && s2Body.digest?.count >= 1,
+      `#116 POST /snooze 清除并触发摘要（${s2.body}）`);
+
+    // until 参数：过去时间戳视为 0
+    const s3 = await callApi(ctx, '/pharos/api/snooze', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { until: Date.now() - 1000 },
+    }).done;
+    const s3Body = JSON.parse(s3.body);
+    assert(s3.state.status === 200 && s3Body.snoozeUntil === 0 && s3Body.active === false,
+      '#116 POST /snooze until<=now 视为清除');
+
+    // PUT /config 也广播 config 帧
+    const beforeCfgCount = sseFrames(res).filter((f) => f.kind === 'config').length;
+    await putConfig(ctx, { volume: 0.77 });
+    await wait(30);
+    const afterCfgFrames = sseFrames(res).filter((f) => f.kind === 'config');
+    assert(afterCfgFrames.length > beforeCfgCount && afterCfgFrames[afterCfgFrames.length - 1].config?.volume === 0.77,
+      '#115 PUT /config 广播静默 config SSE 帧');
+  } finally { disposer(); }
+}
+
+// ---- v1.0 PR1: #118 会话级 watch / mute ----
+{
+  const hostCalls = [];
+  const fakeHostNotifier = {
+    supported: true,
+    platform: 'linux',
+    notify: async (frame) => { hostCalls.push(frame); return { ok: true }; },
+  };
+  const { ctx, fetchStub, disposer } = setup({
+    hostNotifier: fakeHostNotifier,
+    config: {
+      enabled: true,
+      hostNotify: true,
+      doneNotifyMode: 'hidden',
+      snoozeUntil: Date.now() + 600000,
+      webhooks: [{ id: 'w1', url: 'https://example.com/hook', channel: 'generic', enabled: true, events: ['done', 'error'] }],
+    },
+  });
+  fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+  try {
+    // mute 抑制桌面与 webhook，但仍入箱为 session-muted
+    const rMute = await callApi(ctx, '/pharos/api/session-override', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { sessionId: 'SMUTE', mode: 'mute' },
+    }).done;
+    assert(rMute.state.status === 200 && JSON.parse(rMute.body).overrides?.SMUTE?.mode === 'mute', '#118 POST /session-override mute');
+
+    // 新连接 SSE 重放 session-overrides 快照
+    const { res: res2, done: done2 } = openStream(ctx);
+    await done2;
+    const replayFrames = sseFrames(res2).filter((f) => f.kind === 'session-overrides');
+    assert(replayFrames.length >= 1 && replayFrames[0].overrides?.SMUTE?.mode === 'mute', '#118 新 SSE 连接重放 session-overrides');
+
+    // 设置 watch（bypass snooze & done-focused），自动在 done 后清除
+    const rWatch = await callApi(ctx, '/pharos/api/session-override', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { sessionId: 'SWATCH', mode: 'watch' },
+    }).done;
+    assert(rWatch.state.status === 200 && JSON.parse(rWatch.body).overrides?.SWATCH?.mode === 'watch', '#118 POST /session-override watch');
+
+    // 模拟聚焦浏览器在场
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { clientId: 'tab-1', visible: true, focused: true, toastCapable: false },
+    }).done;
+
+    const beforeWh = fetchStub.calls.length;
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'ignored' } }, session: { id: 'SMUTE', header: {} } });
+    await wait(50);
+    assert(fetchStub.calls.length === beforeWh && hostCalls.length === 0, '#118 mute 拦截 webhook 与 hostNotify');
+    const inb = JSON.parse((await callApi(ctx, '/pharos/api/inbox').done).body);
+    assert(inb.items.some((it) => it.sessionId === 'SMUTE' && it.suppressedReason === 'session-muted'), '#118 mute 仍入箱且 suppressedReason=session-muted');
+
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'SWATCH', header: {} } });
+    await wait(60);
+    assert(fetchStub.calls.length === beforeWh + 1, '#118 watch 绕过 snooze 推送 webhook');
+    assert(hostCalls.some((f) => f.sessionId === 'SWATCH' && f.watchOverride === true), '#118 watch 绕过 focused/snooze 推送 hostNotify');
+    const afterOv = JSON.parse((await callApi(ctx, '/pharos/api/session-overrides').done).body);
+    assert(!afterOv.overrides?.SWATCH, '#118 watch 在 done 后自动清除');
+  } finally { disposer(); }
+}
+
+// ---- v1.0 PR1: #119 看门狗 token-budget 与 long-turn ----
+{
+  const { createWatchdog } = await import('../lib/host/watchdog.js');
+  let clock = 1000;
+  const alerts = [];
+  const wd = createWatchdog({
+    getConfig: () => ({ watchdog: { enabled: true, stallMs: 0, maxTurnTokens: 1000, maxTurnDurationMs: 5000, cooldownMs: 60000 } }),
+    onAlert: (a) => alerts.push(a),
+    now: () => clock,
+    checkIntervalMs: 0,
+  });
+  const sess = { id: 'SWD119' };
+  wd.onSessionEvent(sess, { type: 'turn/start' });
+  wd.onTurnTokens('SWD119', 400);
+  assert(alerts.length === 0, '#119 未达 token-budget 不告警');
+  wd.onTurnTokens('SWD119', 700);
+  assert(alerts.length === 1 && alerts[0].subtype === 'token-budget' && alerts[0].tokens === 1100, '#119 达到 token-budget 告警');
+
+  // waitingForUser 期间暂停 long-turn 计时
+  clock += 3000; // active = 3000
+  wd.onSessionEvent(sess, { type: 'approval/asked' });
+  clock += 10000; // waiting = 10000, active 仍为 3000
+  wd.scanStalls();
+  assert(alerts.filter((a) => a.subtype === 'long-turn').length === 0, '#119 等待审批期间不计入 long-turn');
+  wd.onSessionEvent(sess, { type: 'approval/decided' });
+  clock += 2500; // active = 5500 >= 5000
+  wd.scanStalls();
+  assert(alerts.filter((a) => a.subtype === 'long-turn').length === 1, '#119 扣除等待时长后达阈值触发 long-turn');
+  wd.dispose();
+}
+
+// ---- v1.0 PR1: #144 分级升级链（Escalation Policy）----
+{
+  // 1) 无桌面通道：立即发 webhook
+  const { ctx: ctxNoDesk, fetchStub: fetchNoDesk, disposer: dispNoDesk } = setup({
+    config: {
+      enabled: true,
+      escalation: { enabled: true, delayMs: 80, events: ['error'], webhookIds: [], skipImmediateWebhooks: true },
+      webhooks: [{ id: 'w1', url: 'https://example.com/hook', channel: 'generic', enabled: true, events: ['error'] }],
+    },
+  });
+  fetchNoDesk.setImpl(async () => fetchNoDesk.okJson({ ok: true }));
+  try {
+    fireSessionEvent(ctxNoDesk, { type: 'turn/end', reason: { kind: 'error', error: { message: 'no-desk' } }, session: { id: 'ESC0', header: {} } });
+    await wait(40);
+    assert(fetchNoDesk.calls.length === 1, '#144 无桌面通道时立即外发 webhook');
+  } finally { dispNoDesk(); }
+
+  // 2) 有桌面通道：先暂缓，超时后升级推送 webhook；ack/user/message/approval/decided 可取消
+  const { ctx, fetchStub, disposer } = setup({
+    config: {
+      enabled: true,
+      escalation: { enabled: true, delayMs: 90, events: ['error'], webhookIds: ['w-esc'], skipImmediateWebhooks: true },
+      webhooks: [
+        { id: 'w-main', url: 'https://example.com/main', channel: 'generic', enabled: true, events: ['error'] },
+        { id: 'w-esc', url: 'https://example.com/esc', channel: 'generic', enabled: true, events: ['error'] },
+      ],
+    },
+  });
+  fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+  try {
+    const { done } = openStream(ctx);
+    await done;
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { clientId: 'esc-tab', visible: false, focused: false, toastCapable: true },
+    }).done;
+
+    // 2a) 超时未确认 → 升级推送至指定 w-esc
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'unacked' } }, session: { id: 'ESC1', header: {} } });
+    await wait(30);
+    assert(fetchStub.calls.length === 0, '#144 桌面通道在线时暂缓立即 webhook');
+    await wait(120);
+    assert(fetchStub.calls.length === 1 && fetchStub.calls[0].url === 'https://example.com/esc',
+      `#144 超时未确认自动升级推送到指定 webhookIds（calls=${JSON.stringify(fetchStub.calls.map((c) => c.url))}）`);
+
+    // 2b) POST /escalation/ack 取消
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'acked' } }, session: { id: 'ESC2', header: {} } });
+    await wait(20);
+    const ackRes = await callApi(ctx, '/pharos/api/escalation/ack', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { sessionId: 'ESC2' },
+    }).done;
+    assert(ackRes.state.status === 200 && JSON.parse(ackRes.body).cleared === true, '#144 POST /escalation/ack 取消升级计时器');
+    await wait(120);
+    assert(fetchStub.calls.length === 1, '#144 ack 后超时不再推送');
+
+    // 2c) user/message 自动取消
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'user-replied' } }, session: { id: 'ESC3', header: {} } });
+    await wait(20);
+    fireSessionEvent(ctx, { type: 'user/message', session: { id: 'ESC3', header: {} } });
+    await wait(120);
+    assert(fetchStub.calls.length === 1, '#144 user/message 自动取消升级');
+
+    // 2d) approval/decided 自动取消
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'approved' } }, session: { id: 'ESC4', header: {} } });
+    await wait(20);
+    fireSessionEvent(ctx, { type: 'approval/decided', session: { id: 'ESC4', header: {} } });
+    await wait(120);
+    assert(fetchStub.calls.length === 1, '#144 approval/decided 自动取消升级');
+  } finally { disposer(); }
+}
+
+// ---- PR#145 复审回归：#118 无 snooze/quiet 时 mute 拦截 webhook/hostNotify/升级，watch 绕过 minTurnDurationMs ----
+{
+  const hostCalls = [];
+  const fakeHostNotifier = {
+    supported: true,
+    platform: 'linux',
+    notify: async (frame) => { hostCalls.push(frame); return { ok: true }; },
+  };
+  const { ctx, fetchStub, disposer } = setup({
+    hostNotifier: fakeHostNotifier,
+    config: {
+      enabled: true,
+      hostNotify: true,
+      minTurnDurationMs: 60000,
+      escalation: { enabled: true, delayMs: 80, events: ['error'], webhookIds: [], skipImmediateWebhooks: true },
+      webhooks: [{ id: 'w1', url: 'https://example.com/hook', channel: 'generic', enabled: true, events: ['done', 'error'] }],
+    },
+  });
+  fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+  try {
+    // 无任何 quietHours/snooze，纯靠 mute 拦截 webhook 与 hostNotify
+    await callApi(ctx, '/pharos/api/session-override', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { sessionId: 'PMUTE', mode: 'mute' },
+    }).done;
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'must-mute' } }, session: { id: 'PMUTE', header: {} } });
+    await wait(120);
+    assert(fetchStub.calls.length === 0 && hostCalls.length === 0,
+      `PR#145 #118 无 snooze 时 mute 真正拦截 webhook/hostNotify/升级（wh=${fetchStub.calls.length}, hn=${hostCalls.length}）`);
+
+    // 挂起升级后设为 mute → 已挂起升级被取消
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'esc-then-mute' } }, session: { id: 'PMUTE2', header: {} } });
+    await wait(20);
+    await callApi(ctx, '/pharos/api/session-override', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { sessionId: 'PMUTE2', mode: 'mute' },
+    }).done;
+    await wait(120);
+    assert(fetchStub.calls.length === 0, 'PR#145 #118 已挂起升级在 mute 后不再外发');
+
+    // watch 绕过 host 侧 minTurnDurationMs（turn/end 路径）且自动清除
+    await callApi(ctx, '/pharos/api/session-override', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { sessionId: 'PSHORT1', mode: 'watch' },
+    }).done;
+    fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'PSHORT1', header: {} } });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'PSHORT1', header: {} } });
+    await wait(50);
+    assert(fetchStub.calls.length === 1, `PR#145 #118 watch 绕过 turn/end minTurnDurationMs（wh=${fetchStub.calls.length}）`);
+    const ov1 = JSON.parse((await callApi(ctx, '/pharos/api/session-overrides').done).body);
+    assert(!ov1.overrides?.PSHORT1, 'PR#145 #118 watch 在短回合 turn/end done 后自动清除');
+
+    // watch 绕过 host 侧 minTurnDurationMs（agent/status idle 兜底路径）且自动清除
+    await callApi(ctx, '/pharos/api/session-override', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { sessionId: 'PSHORT2', mode: 'watch' },
+    }).done;
+    fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'PSHORT2', header: {} } });
+    fireAgentEvent(ctx, 'agent/status', { status: 'idle', agent: { id: 'PSHORT2', session: { id: 'PSHORT2', header: {} } } });
+    await wait(50);
+    assert(fetchStub.calls.length === 2, `PR#145 #118 watch 绕过 agent/status idle minTurnDurationMs（wh=${fetchStub.calls.length}）`);
+    const ov2 = JSON.parse((await callApi(ctx, '/pharos/api/session-overrides').done).body);
+    assert(!ov2.overrides?.PSHORT2, 'PR#145 #118 watch 在 agent/status idle done 后自动清除');
+  } finally { disposer(); }
+}
+
+// ---- PR#145 复审回归：#144 关闭/移除事件取消挂起、skipImmediateWebhooks:false、同会话多事件、turn/end 与按条 inbox/read ack ----
+{
+  const { ctx, fetchStub, disposer } = setup({
+    config: {
+      enabled: true,
+      escalation: { enabled: true, delayMs: 80, events: ['error', 'watchdog'], webhookIds: [], skipImmediateWebhooks: true },
+      webhooks: [{ id: 'w1', url: 'https://example.com/hook', channel: 'generic', enabled: true, events: ['error', 'watchdog', 'needs-you'] }],
+    },
+  });
+  fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+  try {
+    const { done } = openStream(ctx);
+    await done;
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { clientId: 'esc-r2', visible: false, focused: false, toastCapable: true },
+    }).done;
+
+    // 关闭 escalation.enabled 取消已挂起计时器
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'cancel-by-disable' } }, session: { id: 'ER1', header: {} } });
+    await wait(15);
+    await putConfig(ctx, { escalation: { enabled: false, delayMs: 80, events: ['error', 'watchdog'], webhookIds: [], skipImmediateWebhooks: true } });
+    await wait(110);
+    assert(fetchStub.calls.length === 0, 'PR#145 #144 关闭 escalation.enabled 取消挂起计时器');
+
+    // 从 events 移除某事件取消已挂起计时器
+    await putConfig(ctx, { escalation: { enabled: true, delayMs: 80, events: ['error', 'watchdog'], webhookIds: [], skipImmediateWebhooks: true } });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'cancel-by-events' } }, session: { id: 'ER2', header: {} } });
+    await wait(15);
+    await putConfig(ctx, { escalation: { enabled: true, delayMs: 80, events: ['watchdog'], webhookIds: [], skipImmediateWebhooks: true } });
+    await wait(110);
+    assert(fetchStub.calls.length === 0, 'PR#145 #144 从 events 移除后取消已挂起计时器');
+
+    // turn/end 取消先前挂起的升级
+    await putConfig(ctx, { escalation: { enabled: true, delayMs: 80, events: ['error', 'watchdog'], webhookIds: [], skipImmediateWebhooks: true } });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'turn-end-ack' } }, session: { id: 'ER3', header: {} } });
+    await wait(15);
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'ER3', header: {} } });
+    await wait(110);
+    assert(fetchStub.calls.length === 0, 'PR#145 #144 turn/end 取消先前挂起的升级');
+
+    // 按条 POST /inbox/read { ids: [id] } 取消对应会话升级
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'inbox-item-ack' } }, session: { id: 'ER4', header: {} } });
+    await wait(15);
+    const inb = JSON.parse((await callApi(ctx, '/pharos/api/inbox').done).body);
+    const er4Item = inb.items.find((it) => it.sessionId === 'ER4');
+    assert(er4Item, 'PR#145 #144 收件箱存在 ER4 记录');
+    await callApi(ctx, '/pharos/api/inbox/read', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { ids: [er4Item.id] },
+    }).done;
+    await wait(110);
+    assert(fetchStub.calls.length === 0, 'PR#145 #144 按条 inbox/read 取消对应会话升级');
+
+    // skipImmediateWebhooks:false → 立即发送且仍调度延迟升级
+    await putConfig(ctx, { escalation: { enabled: true, delayMs: 80, events: ['error'], webhookIds: [], skipImmediateWebhooks: false } });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'both-imm-and-esc' } }, session: { id: 'ER5', header: {} } });
+    await wait(25);
+    assert(fetchStub.calls.length === 1, `PR#145 #144 skipImmediateWebhooks:false 立即发 webhook（wh=${fetchStub.calls.length}）`);
+    await wait(100);
+    assert(fetchStub.calls.length === 2, `PR#145 #144 skipImmediateWebhooks:false 超时仍发升级（wh=${fetchStub.calls.length}）`);
+  } finally { disposer(); }
+
+  // 同会话多条事件不互相覆盖，ackSession 取消全部
+  const { createEscalationManager } = await import('../lib/host/escalation.js');
+  const escalated = [];
+  const mgr = createEscalationManager({
+    getConfig: () => ({ enabled: true, delayMs: 60, events: ['error', 'watchdog'], webhookIds: [], skipImmediateWebhooks: true }),
+    onEscalate: (f) => escalated.push(f.id),
+  });
+  mgr.schedule({ id: 'f1', kind: 'error', sessionId: 'SMULTI' });
+  mgr.schedule({ id: 'f2', kind: 'watchdog', sessionId: 'SMULTI' });
+  assert(mgr.pendingCount() === 2, 'PR#145 #144 同会话多条升级事件不互相覆盖');
+  await wait(100);
+  assert(escalated.length === 2 && escalated.includes('f1') && escalated.includes('f2'),
+    `PR#145 #144 同会话两条事件均触发升级（got=${JSON.stringify(escalated)}）`);
+  mgr.schedule({ id: 'f3', kind: 'error', sessionId: 'SMULTI' });
+  mgr.schedule({ id: 'f4', kind: 'watchdog', sessionId: 'SMULTI' });
+  assert(mgr.ackSession('SMULTI') === true && mgr.pendingCount() === 0, 'PR#145 #144 ackSession 取消同会话全部挂起任务');
+  mgr.dispose();
+}
+
+// ---- PR#145 复审回归：#117 并发 flush/dispose 竞态不丢数据 + 失败写保留 dirty ----
+{
+  const { createInbox } = await import('../lib/host/inbox.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pharos-inbox-race-'));
+  const inboxFile = path.join(tmpDir, 'pharos-inbox.json');
+  try {
+    const box = createInbox({ maxSize: 10, persistPath: inboxFile, flushDelayMs: 5000 });
+    box.record({ id: 'A', kind: 'done', sessionId: 'S1', note: 'first', ts: 1 });
+    const pendingFlush = box.flush(); // 启动异步写 [A]
+    box.record({ id: 'B', kind: 'done', sessionId: 'S2', note: 'second', ts: 2 });
+    box.dispose(); // 同步写 [A,B] 并使在途 [A] 失效
+    await pendingFlush;
+    const saved = JSON.parse(fs.readFileSync(inboxFile, 'utf8'));
+    assert(saved.map((x) => x.id).join(',') === 'A,B',
+      `PR#145 #117 flush/dispose 竞态不丢失最新记录（saved=${JSON.stringify(saved.map((x) => x.id))}）`);
+
+    // 写失败（目标路径是目录）保留 dirty，恢复路径后重试成功
+    const badDir = path.join(tmpDir, 'is-a-dir');
+    fs.mkdirSync(badDir);
+    const box2 = createInbox({ maxSize: 10, persistPath: badDir, flushDelayMs: 5000, log: () => {} });
+    box2.record({ id: 'R1', kind: 'done', sessionId: 'S1', note: 'retry-me', ts: 1 });
+    await box2.flush(); // 失败，应保留 dirty
+    fs.rmdirSync(badDir);
+    await box2.flush(); // 重试成功
+    assert(JSON.parse(fs.readFileSync(badDir, 'utf8')).map((x) => x.id).join(',') === 'R1',
+      'PR#145 #117 异步写失败保留 dirty 且重试可落盘');
+    box2.dispose();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---- PR#145 复审回归：#119 host 集成 assistant/message.usage → token-budget 告警 ----
+{
+  const { ctx, disposer } = setup({
+    config: {
+      enabled: true,
+      watchdog: { enabled: true, stallMs: 0, maxTurnTokens: 500, maxTurnDurationMs: 0, cooldownMs: 60000 },
+    },
+  });
+  try {
+    const { res, done } = openStream(ctx);
+    await done;
+    const sess = { id: 'SINT119', header: {} };
+    fireSessionEvent(ctx, { type: 'turn/start', session: sess });
+    fireSessionEvent(ctx, { type: 'assistant/message', session: sess, usage: { totalTokens: 600 } });
+    await wait(50);
+    const wdFrames = sseFrames(res).filter((f) => f.kind === 'watchdog' && f.subtype === 'token-budget' && f.sessionId === 'SINT119');
+    assert(wdFrames.length === 1 && wdFrames[0].tokens === 600,
+      `PR#145 #119 host 集成 assistant/message.usage 触发 token-budget（got=${JSON.stringify(wdFrames.map((f) => [f.subtype, f.tokens]))}）`);
+  } finally { disposer(); }
+}
+
+// ---- PR#145 二次复核回归：#117 迟到异步 rename 不覆盖 dispose 最终快照 + #144 agent/status idle ack ----
+{
+  const { createInbox } = await import('../lib/host/inbox.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pharos-inbox-late-rename-'));
+  const inboxFile = path.join(tmpDir, 'pharos-inbox.json');
+  try {
+    let renameStarted = false;
+    const delayedRename = async (from, to) => {
+      renameStarted = true;
+      await wait(80);
+      await fs.promises.rename(from, to);
+    };
+    const box = createInbox({ maxSize: 10, persistPath: inboxFile, flushDelayMs: 5000, renameImpl: delayedRename });
+    box.record({ id: 'A', kind: 'done', sessionId: 'S1', note: 'first', ts: 1 });
+    const pendingFlush = box.flush();
+    await wait(15); // 确保 delayedRename 已进入在途阶段
+    assert(renameStarted, 'PR#145 #117 探针 rename 已进入在途阶段');
+    box.record({ id: 'B', kind: 'done', sessionId: 'S2', note: 'second', ts: 2 });
+    box.dispose();
+    await pendingFlush;
+    const saved = JSON.parse(fs.readFileSync(inboxFile, 'utf8'));
+    assert(saved.map((x) => x.id).join(',') === 'A,B',
+      `PR#145 #117 迟到异步 rename 完成后最终快照仍为 [A,B]（saved=${JSON.stringify(saved.map((x) => x.id))}）`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // agent/status idle：正常收尾（turn/end 已消费 record）不取消刚创建的 error 升级；真正兜底（record 仍在）才取消先前的挂起升级
+  const { ctx, fetchStub, disposer } = setup({
+    config: {
+      enabled: true,
+      watchdog: { enabled: true, stallMs: 0, maxTurnTokens: 500, maxTurnDurationMs: 0, cooldownMs: 60000 },
+      escalation: { enabled: true, delayMs: 80, events: ['error', 'watchdog'], webhookIds: [], skipImmediateWebhooks: true },
+      webhooks: [{ id: 'w1', url: 'https://example.com/hook', channel: 'generic', enabled: true, events: ['error', 'watchdog'] }],
+    },
+  });
+  fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+  try {
+    const { done } = openStream(ctx);
+    await done;
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { clientId: 'esc-idle', visible: false, focused: false, toastCapable: true },
+    }).done;
+
+    // 1) 反向回归：turn/start → turn/end(error) → 紧随其后的 agent/status idle 不得取消 error 升级
+    const sessErr = { id: 'ESC-IDLE-NORMAL', header: {} };
+    fireSessionEvent(ctx, { type: 'turn/start', session: sessErr });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'normal-tail-after-error' } }, session: sessErr });
+    await wait(20);
+    fireAgentEvent(ctx, 'agent/status', { status: 'idle', agent: { id: 'ESC-IDLE-NORMAL', session: sessErr } });
+    await wait(120);
+    assert(fetchStub.calls.length === 1,
+      `PR#145 #144 turn/end(error) 后紧随的 agent/status idle 不取消升级（calls=${fetchStub.calls.length}）`);
+
+    // 2) 真正兜底：turn/start → watchdog(token-budget) 挂起升级（record 仍在）→ agent/status idle 兜底取消升级
+    const sessFb = { id: 'ESC-IDLE-FALLBACK', header: {} };
+    fireSessionEvent(ctx, { type: 'turn/start', session: sessFb });
+    fireSessionEvent(ctx, { type: 'assistant/message', session: sessFb, usage: { totalTokens: 600 } });
+    await wait(20);
+    fireAgentEvent(ctx, 'agent/status', { status: 'idle', agent: { id: 'ESC-IDLE-FALLBACK', session: sessFb } });
+    await wait(120);
+    assert(fetchStub.calls.length === 1,
+      `PR#145 #144 agent/status idle 兜底（record 仍在）取消先前挂起的升级（calls=${fetchStub.calls.length}）`);
+  } finally { disposer(); }
 }
 
 console.log(failed === 0
