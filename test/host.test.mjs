@@ -5701,6 +5701,56 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
   } finally { disposer(); }
 }
 
+// ---- PR#145 二次复核回归：#117 迟到异步 rename 不覆盖 dispose 最终快照 + #144 agent/status idle ack ----
+{
+  const { createInbox } = await import('../lib/host/inbox.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pharos-inbox-late-rename-'));
+  const inboxFile = path.join(tmpDir, 'pharos-inbox.json');
+  try {
+    let renameStarted = false;
+    const delayedRename = async (from, to) => {
+      renameStarted = true;
+      await wait(80);
+      await fs.promises.rename(from, to);
+    };
+    const box = createInbox({ maxSize: 10, persistPath: inboxFile, flushDelayMs: 5000, renameImpl: delayedRename });
+    box.record({ id: 'A', kind: 'done', sessionId: 'S1', note: 'first', ts: 1 });
+    const pendingFlush = box.flush();
+    await wait(15); // 确保 delayedRename 已进入在途阶段
+    assert(renameStarted, 'PR#145 #117 探针 rename 已进入在途阶段');
+    box.record({ id: 'B', kind: 'done', sessionId: 'S2', note: 'second', ts: 2 });
+    box.dispose();
+    await pendingFlush;
+    const saved = JSON.parse(fs.readFileSync(inboxFile, 'utf8'));
+    assert(saved.map((x) => x.id).join(',') === 'A,B',
+      `PR#145 #117 迟到异步 rename 完成后最终快照仍为 [A,B]（saved=${JSON.stringify(saved.map((x) => x.id))}）`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // agent/status idle 兜底路径取消挂起的升级
+  const { ctx, fetchStub, disposer } = setup({
+    config: {
+      enabled: true,
+      escalation: { enabled: true, delayMs: 80, events: ['error'], webhookIds: [], skipImmediateWebhooks: true },
+      webhooks: [{ id: 'w1', url: 'https://example.com/hook', channel: 'generic', enabled: true, events: ['error'] }],
+    },
+  });
+  fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+  try {
+    const { done } = openStream(ctx);
+    await done;
+    await callApi(ctx, '/pharos/api/presence', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { clientId: 'esc-idle', visible: false, focused: false, toastCapable: true },
+    }).done;
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'pending-before-idle' } }, session: { id: 'ESC-IDLE', header: {} } });
+    await wait(20);
+    fireAgentEvent(ctx, 'agent/status', { status: 'idle', agent: { id: 'ESC-IDLE', session: { id: 'ESC-IDLE', header: {} } } });
+    await wait(110);
+    assert(fetchStub.calls.length === 0, 'PR#145 #144 agent/status idle 兜底取消先前挂起的升级');
+  } finally { disposer(); }
+}
+
 console.log(failed === 0
   ? `\nhost.test: 全部断言通过（${passed} 项）`
   : `\nhost.test: ${failed} 项失败 / ${passed} 项通过`);
