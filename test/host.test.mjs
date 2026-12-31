@@ -5728,12 +5728,13 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  // agent/status idle 兜底路径取消挂起的升级
+  // agent/status idle：正常收尾（turn/end 已消费 record）不取消刚创建的 error 升级；真正兜底（record 仍在）才取消先前的挂起升级
   const { ctx, fetchStub, disposer } = setup({
     config: {
       enabled: true,
-      escalation: { enabled: true, delayMs: 80, events: ['error'], webhookIds: [], skipImmediateWebhooks: true },
-      webhooks: [{ id: 'w1', url: 'https://example.com/hook', channel: 'generic', enabled: true, events: ['error'] }],
+      watchdog: { enabled: true, stallMs: 0, maxTurnTokens: 500, maxTurnDurationMs: 0, cooldownMs: 60000 },
+      escalation: { enabled: true, delayMs: 80, events: ['error', 'watchdog'], webhookIds: [], skipImmediateWebhooks: true },
+      webhooks: [{ id: 'w1', url: 'https://example.com/hook', channel: 'generic', enabled: true, events: ['error', 'watchdog'] }],
     },
   });
   fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
@@ -5743,11 +5744,26 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
     await callApi(ctx, '/pharos/api/presence', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: { clientId: 'esc-idle', visible: false, focused: false, toastCapable: true },
     }).done;
-    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'pending-before-idle' } }, session: { id: 'ESC-IDLE', header: {} } });
+
+    // 1) 反向回归：turn/start → turn/end(error) → 紧随其后的 agent/status idle 不得取消 error 升级
+    const sessErr = { id: 'ESC-IDLE-NORMAL', header: {} };
+    fireSessionEvent(ctx, { type: 'turn/start', session: sessErr });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'error', error: { message: 'normal-tail-after-error' } }, session: sessErr });
     await wait(20);
-    fireAgentEvent(ctx, 'agent/status', { status: 'idle', agent: { id: 'ESC-IDLE', session: { id: 'ESC-IDLE', header: {} } } });
-    await wait(110);
-    assert(fetchStub.calls.length === 0, 'PR#145 #144 agent/status idle 兜底取消先前挂起的升级');
+    fireAgentEvent(ctx, 'agent/status', { status: 'idle', agent: { id: 'ESC-IDLE-NORMAL', session: sessErr } });
+    await wait(120);
+    assert(fetchStub.calls.length === 1,
+      `PR#145 #144 turn/end(error) 后紧随的 agent/status idle 不取消升级（calls=${fetchStub.calls.length}）`);
+
+    // 2) 真正兜底：turn/start → watchdog(token-budget) 挂起升级（record 仍在）→ agent/status idle 兜底取消升级
+    const sessFb = { id: 'ESC-IDLE-FALLBACK', header: {} };
+    fireSessionEvent(ctx, { type: 'turn/start', session: sessFb });
+    fireSessionEvent(ctx, { type: 'assistant/message', session: sessFb, usage: { totalTokens: 600 } });
+    await wait(20);
+    fireAgentEvent(ctx, 'agent/status', { status: 'idle', agent: { id: 'ESC-IDLE-FALLBACK', session: sessFb } });
+    await wait(120);
+    assert(fetchStub.calls.length === 1,
+      `PR#145 #144 agent/status idle 兜底（record 仍在）取消先前挂起的升级（calls=${fetchStub.calls.length}）`);
   } finally { disposer(); }
 }
 
