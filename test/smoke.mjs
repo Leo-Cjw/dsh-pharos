@@ -5508,6 +5508,53 @@ if (!m1Ready) {
   }
 }
 
+// ---- PR#145 复审回归：#118 mute 拦截 re-alert、postSessionOverride 失败回滚、#115 storage & 设置页 sync ----
+{
+  const r = m1Reload({ bag: { pageFocus: false } });
+  const cfgEvents = [];
+  r.context.document.addEventListener('pharos:config-update', (ev) => cfgEvents.push(ev.detail));
+  let overrideStatus = 500;
+  r.context.fetch = async (url, init) => {
+    if (String(url).endsWith('/pharos/api/session-override')) {
+      return { ok: overrideStatus < 400, status: overrideStatus, json: async () => ({ ok: overrideStatus < 400 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  const d = m1Apply(r, { extraRows: { S1: { id: 'S1', displayTitle: 'Task 1' } } });
+  const es = r.ES.instances.at(-1);
+  await m1Wait();
+  try {
+    // 置为 server 配置源
+    es.dispatch({ kind: 'config', silent: true, config: { enabled: true, toast: true, reAlertMs: 30, snoozeUntil: 0 } }, 'pharos');
+    m1a(cfgEvents.length >= 1 && cfgEvents.at(-1).enabled === true && cfgEvents.at(-1).snoozeUntil === 0,
+      'PR#145 #115 pharos:config-update detail 包含完整配置');
+
+    // postSessionOverride 服务端 500 时回滚
+    overrideStatus = 500;
+    r.context.window.__dshPharos.muteSession('S1');
+    await m1Wait(30);
+    m1a(!r.context.window.__dshPharos.sessionOverrides().S1,
+      'PR#145 #118 postSessionOverride HTTP 500 回滚本地覆盖');
+
+    // mute 拦截已排队的 re-alert
+    overrideStatus = 200;
+    const beforeReAlert = r.bag.notifications.length;
+    d.status.set('S1', { running: true, pendingInteraction: { id: 'p1', kind: 'approval', toolName: 'bash' }, completionUnread: false });
+    d.tick();
+    await m1Wait(5);
+    r.context.window.__dshPharos.muteSession('S1');
+    await m1Wait(60);
+    m1a(r.bag.notifications.length <= beforeReAlert + 1,
+      `PR#145 #118 mute 后已排队 re-alert 不再弹出（delta=${r.bag.notifications.length - beforeReAlert}）`);
+
+    // 长度 > 128 拒绝本地写入
+    m1a(r.context.window.__dshPharos.muteSession('x'.repeat(129)) === false,
+      'PR#145 #118 sessionId 超过 128 字符被拒绝');
+  } finally {
+    d.teardown();
+  }
+}
+
 console.log(failed + m1Failed === 0
   ? `\n全部断言通过（v0.3 ${notifications.length} 条通知 / audioCtx ${audioCtxCreated}；M1 ${m1Passed} 项）`
   : `\n${failed} 项失败（v0.3）+ ${m1Failed} 项失败（M1）`);
