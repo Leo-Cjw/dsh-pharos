@@ -5767,6 +5767,87 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
   } finally { disposer(); }
 }
 
+// ---- v1.0 PR3: #112 POST /pharos/api/webhooks/test 与 DELETE /pharos/api/webhooks/failures ----
+{
+  const { ctx, fetchStub, disposer } = setup({
+    config: {
+      enabled: true,
+      allowPrivateWebhookUrls: false,
+      snoozeUntil: Date.now() + 600000, // 验证单条测试不受 snooze/quiet 拦截
+      webhooks: [
+        { id: 'wh-saved', name: 'Saved', channel: 'generic', url: 'https://example.com/hook', secret: 'TOPSECRET', enabled: true, events: ['done'] },
+      ],
+    },
+  });
+  fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+  try {
+    // 1) 正常公网测试（绕过 snooze，且掩码密钥在 id+url+channel 匹配时回填用于 HMAC 签名）
+    const t1 = await callApi(ctx, '/pharos/api/webhooks/test', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: { id: 'wh-saved', channel: 'generic', url: 'https://example.com/hook', secret: '***', includeLocation: true },
+    }).done;
+    const t1Body = JSON.parse(t1.body);
+    assert(t1.state.status === 200 && t1Body.ok === true && t1Body.status === 200 && typeof t1Body.latencyMs === 'number',
+      `#112 POST /webhooks/test 成功返回 ok/status/latencyMs（${t1.body}）`);
+    const sentCall = fetchStub.calls.at(-1);
+    const sentHeaders = sentCall?.opts?.headers || {};
+    const sentBody = JSON.parse(sentCall?.opts?.body || '{}');
+    assert(Boolean(sentHeaders['webhook-signature']), '#112 匹配已保存行时掩码密钥被安全还原并签名');
+    assert(sentBody.cwd === '/workspace/demo-app' && sentBody.branch === 'main',
+      '#112 includeLocation=true 时测试载荷包含 cwd 与 branch');
+
+    // 2) 安全防护：修改 URL 但仍携带 *** 必须拒绝，防止密钥外泄
+    const beforeCalls = fetchStub.calls.length;
+    const tLeak = await callApi(ctx, '/pharos/api/webhooks/test', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: { id: 'wh-saved', channel: 'generic', url: 'https://evil.example/steal', secret: '***' },
+    }).done;
+    assert(tLeak.state.status === 400 && fetchStub.calls.length === beforeCalls,
+      `#112 修改 URL 时拒绝回填掩码密钥（status=${tLeak.state.status}）`);
+
+    // 3) SSRF 私网地址拦截（不写入失败环缓冲，不发起 fetch）
+    const tPriv = await callApi(ctx, '/pharos/api/webhooks/test', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: { channel: 'generic', url: 'http://127.0.0.1:9999/hook' },
+    }).done;
+    const tPrivBody = JSON.parse(tPriv.body);
+    assert(tPriv.state.status === 200 && tPrivBody.ok === false && fetchStub.calls.length === beforeCalls,
+      `#112 私网 URL 在测试端点同样受 SSRF 拦截（${tPriv.body}）`);
+    const failAfterTest = JSON.parse((await callApi(ctx, '/pharos/api/webhooks/failures').done).body);
+    assert(failAfterTest.failures.length === 0, '#112 单条测试失败不污染失败日志环缓冲');
+
+    // 4) 参数校验：缺 url / telegram 缺 chatId 返回 400
+    const tNoUrl = await callApi(ctx, '/pharos/api/webhooks/test', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { channel: 'generic' },
+    }).done;
+    assert(tNoUrl.state.status === 400, '#112 缺 url 返回 400');
+    const tTgNoChat = await callApi(ctx, '/pharos/api/webhooks/test', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: { channel: 'telegram', url: 'https://api.telegram.org' },
+    }).done;
+    assert(tTgNoChat.state.status === 400, '#112 telegram 缺 chatId 返回 400');
+
+    // 5) DELETE /pharos/api/webhooks/failures：产生一条真实失败 → 查询 → 跨源拒绝 → 同源清空
+    await putConfig(ctx, { snoozeUntil: 0, webhooks: [{ id: 'w-fail', channel: 'generic', url: 'http://127.0.0.1:9999/bad', enabled: true, events: ['done'] }] });
+    fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: { id: 'WF1', header: {} } });
+    await wait(50);
+    const f1 = JSON.parse((await callApi(ctx, '/pharos/api/webhooks/failures').done).body);
+    assert(f1.failures.length === 1, `#112 真实失败已记录（count=${f1.failures.length}）`);
+    const delCross = await callApi(ctx, '/pharos/api/webhooks/failures', {
+      method: 'DELETE', headers: { origin: 'https://evil.example' },
+    }).done;
+    assert(delCross.state.status === 403, '#112 DELETE /webhooks/failures 跨源返回 403');
+    const delOk = await callApi(ctx, '/pharos/api/webhooks/failures', { method: 'DELETE' }).done;
+    const delBody = JSON.parse(delOk.body);
+    assert(delOk.state.status === 200 && delBody.ok === true && delBody.cleared === 1,
+      `#112 DELETE /webhooks/failures 清空失败记录（${delOk.body}）`);
+    const f2 = JSON.parse((await callApi(ctx, '/pharos/api/webhooks/failures').done).body);
+    assert(f2.failures.length === 0, '#112 清空后 GET /webhooks/failures 返回空数组');
+  } finally { disposer(); }
+}
+
 console.log(failed === 0
   ? `\nhost.test: 全部断言通过（${passed} 项）`
   : `\nhost.test: ${failed} 项失败 / ${passed} 项通过`);

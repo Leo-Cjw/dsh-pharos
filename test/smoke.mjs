@@ -3244,6 +3244,7 @@ if (!m1Ready) {
         console,
         setTimeout,
         clearTimeout,
+        URL,
         navigator: { language: 'zh-CN' },
         document: { documentElement: { lang: 'zh-CN' } },
       };
@@ -5621,6 +5622,52 @@ if (!m1Ready) {
       && findNodes(vTabCheck.tree, (n) => n.props && 'data-pharos-test' in n.props).length === 0,
       'PR#146 切换至 inbox tab 隐藏 stats、高级(apiToken) 与测试卡片');
 
+    // ---- v1.0 PR3: #112 Webhook 单条测试、模板预览、includeLocation、私网提示与失败日志抽屉 ----
+    {
+      m1a(internals.STR.zh.whTemplateVarsHint.includes('{cwd}') && internals.STR.zh.whTemplateVarsHint.includes('{branch}') && internals.STR.zh.whTemplateVarsHint.includes('{workspace}')
+        && internals.STR.en.whTemplateVarsHint.includes('{cwd}') && internals.STR.en.whTemplateVarsHint.includes('{branch}') && internals.STR.en.whTemplateVarsHint.includes('{workspace}'),
+        '#112 whTemplateVarsHint 中英文补齐 {cwd}{branch}{workspace}');
+      const whList = [
+        { _key: 'k-priv', id: 'k-priv', name: 'LAN', channel: 'generic', url: 'http://192.168.1.10/hook', secret: '', _secretDirty: false, _secretCleared: false, _hasSecret: false, events: [], enabled: true, includeLocation: true, template: '{title} | {workspace}/{branch}' },
+        { _key: 'k-meta', id: 'k-meta', name: 'Meta', channel: 'generic', url: 'http://169.254.169.254/latest/meta-data', secret: '', _secretDirty: false, _secretCleared: false, _hasSecret: false, events: [], enabled: true, includeLocation: false, template: '{note}' },
+      ];
+      const vWh = renderView({
+        0: { ...dc, language: 'en', allowPrivateWebhookUrls: false },
+        1: whList,
+        8: [{ ts: Date.now(), channel: 'generic', url: 'https://example.com/***', error: 'HTTP 502' }],
+        33: { 'k-priv': { busy: false, ok: true, status: 200, latencyMs: 42, error: '' } },
+        34: true, // whFailuresOpen
+        35: false,
+      });
+      m1a(findNodes(vWh.tree, (n) => n.props && n.props['data-pharos-wh-test'] === 'k-priv').length === 1,
+        '#112 Webhook 卡片展示发送测试按钮');
+      const testResNode = findNodes(vWh.tree, (n) => n.props && n.props['data-pharos-wh-test-result'] === 'k-priv')[0];
+      m1a(collectNodeText(testResNode).includes('200') && collectNodeText(testResNode).includes('42ms'),
+        '#112 Webhook 卡片展示内联测试结果');
+      const privCard = findNodes(vWh.tree, (n) => n.props && n.props['data-pharos-webhook'] === 'k-priv')[0];
+      const metaCard = findNodes(vWh.tree, (n) => n.props && n.props['data-pharos-webhook'] === 'k-meta')[0];
+      m1a(findNodes(privCard, (n) => n.props && n.props['data-pharos-url-warn'] === 'private').length === 1,
+        '#112 关闭 allowPrivateWebhookUrls 时私网 URL 显示内联警告');
+      m1a(findNodes(metaCard, (n) => n.props && n.props['data-pharos-url-warn'] === 'metadata').length === 1,
+        '#112 元数据 URL 始终显示拦截警告');
+      m1a(findNodes(privCard, (n) => n.props && n.props['data-pharos-wh-include-location'] === 'k-priv').length === 1,
+        '#112 generic 渠道展示 includeLocation 勾选框');
+      const previewNode = findNodes(privCard, (n) => n.props && n.props['data-pharos-tpl-preview'] === 'k-priv')[0];
+      m1a(collectNodeText(previewNode).includes('demo-app/main'),
+        `#112 模板实时预览渲染 {workspace}/{branch}（got=${JSON.stringify(collectNodeText(previewNode))}）`);
+      const vWhAllow = renderView({ 0: { ...dc, language: 'en', allowPrivateWebhookUrls: true }, 1: whList });
+      const privCardAllow = findNodes(vWhAllow.tree, (n) => n.props && n.props['data-pharos-webhook'] === 'k-priv')[0];
+      const metaCardAllow = findNodes(vWhAllow.tree, (n) => n.props && n.props['data-pharos-webhook'] === 'k-meta')[0];
+      m1a(findNodes(privCardAllow, (n) => n.props && n.props['data-pharos-url-warn'] === 'private').length === 0
+        && findNodes(metaCardAllow, (n) => n.props && n.props['data-pharos-url-warn'] === 'metadata').length === 1,
+        '#112 开启 allowPrivateWebhookUrls 后隐藏私网提示但仍保留元数据警告');
+      const drawer = findNodes(vWh.tree, (n) => n.props && 'data-pharos-wh-failures-drawer' in n.props)[0];
+      m1a(drawer && collectNodeText(drawer).includes('HTTP 502')
+        && findNodes(drawer, (n) => n.props && 'data-pharos-wh-failures-refresh' in n.props).length === 1
+        && findNodes(drawer, (n) => n.props && 'data-pharos-wh-failures-clear' in n.props).length === 1,
+        '#112 失败日志抽屉展示错误记录与刷新/清空按钮');
+    }
+
     // pharos:config-update 冲突判定：focused 无 dirty 不误报；dirty 仅改 snoozeUntil 不误报；dirty 且改 volume 报冲突
     {
       const listeners146 = [];
@@ -5640,7 +5687,7 @@ if (!m1Ready) {
           0: { ...dc, language: 'en', volume: 0.5, snoozeUntil: 0 }, 1: [], 2: 'ok', 3: { text: '', kind: '' }, 4: false,
           5: [], 6: 'keep', 7: '', 8: [], 9: null, 10: 'granted', 11: false, 12: false, 13: 'linux',
           14: [], 15: 0, 16: {}, 17: {}, 18: null, 19: null, 20: 'ok', 21: false, 22: 0, 23: false,
-          24: saveBox146, 25: 'all', 26: false, 27: '', 28: '', 29: false, 30: {}, 31: null, 32: 0,
+          24: saveBox146, 25: 'all', 26: false, 27: '', 28: '', 29: false, 30: {}, 31: null, 32: 0, 33: {}, 34: false, 35: false,
         };
         let stIdx = 0;
         reactMock.useState = (init) => {
