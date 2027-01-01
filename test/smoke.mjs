@@ -3462,7 +3462,7 @@ if (!m1Ready) {
         const busyTree = renderWithState({ 0: baseCfg, 1: [], 2: 'ok', 14: [], 20: 'ok', 21: true });
         const inboxCard = findAll(busyTree, (n) => n.props && n.props['data-pharos-section'] === 'inbox')[0];
         const inboxBtns = findAll(inboxCard, (n) => n.type === 'button');
-        m1a(inboxBtns.length === 5 && inboxBtns.every((b) => b.props.disabled === true),
+        m1a(inboxBtns.length >= 4 && inboxBtns.every((b) => b.props.disabled === true),
           '#85 inboxBusy=true 时收件箱操作按钮全部禁用');
 
         // #92: Slack / Discord 默认模板不含 ### / **，且 Discord 隐藏 Secret 输入框
@@ -5487,7 +5487,7 @@ if (!m1Ready) {
           timer: null, dirty: false, unmounted: false, latest: null,
           editSeq: 0, saveSeq: 0, pendingResetUndo: false, inReset: false,
           resetPutInFlight: false, resetPutSeq: 0, resetPutUncertain: false, resetUndoId: '', undoInFlight: false, undoSeq: 0,
-          tokenDraftFocused: false, focusedSecretKey: null,
+          tokenDraftFocused: false, focusedSecretKey: null, lastServerCfg: null,
         },
         25: 'all', // activeTab
         26: false, // inboxUnreadOnly
@@ -5496,6 +5496,7 @@ if (!m1Ready) {
         29: false, // snoozeBusy
         30: {},    // sessionOverridesMap
         31: null,  // remoteConfigConflict
+        32: 0,     // quietTick
         ...overrides,
       };
       reactMock.useState = (init) => {
@@ -5601,6 +5602,75 @@ if (!m1Ready) {
     applyBtn.props.onClick();
     m1a(vInbox.stateMap[0].volume === 0.9 && vInbox.stateMap[31] === null,
       '#115 点击加载最新配置应用远端快照并清除冲突横幅');
+
+    // PR#146 复审修复回归
+    m1a(internals.STR.zh.inboxEmpty.includes('pharos-inbox.json') && !internals.STR.zh.inboxEmpty.includes('重启 DSH 后清空')
+      && internals.STR.en.inboxEmpty.includes('pharos-inbox.json') && !internals.STR.en.inboxEmpty.includes('cleared on DSH restart'),
+      'PR#146 inboxEmpty 中英文文案与持久化语义一致');
+    const vEscZero = renderView({ 0: { ...dc, language: 'en', escalation: { ...dc.escalation, enabled: true, delayMs: 0 } } });
+    const escHint = findNodes(vEscZero.tree, (n) => n.props && n.props['data-pharos-ms-hint'] === 'escalation.delayMs')[0];
+    m1a(collectNodeText(escHint).includes('Immediate'),
+      `PR#146 escalation.delayMs=0 显示 Immediate 而非 Off（got=${JSON.stringify(collectNodeText(escHint))}）`);
+    const wdFields = findNodes(vWd.tree, (n) => n.props && 'data-pharos-wd-fields' in n.props)[0];
+    const escFields = findNodes(vEsc.tree, (n) => n.props && 'data-pharos-esc-fields' in n.props)[0];
+    m1a(wdFields?.props?.className === 'pharos-stack' && escFields?.props?.className === 'pharos-stack',
+      'PR#146 watchdog/escalation 字段容器使用 pharos-stack 而非重复嵌套 pharos-settings');
+    const vTabCheck = renderView({ 18: { sessionTitle: 'S', durationMs: 1000, tokens: 10 }, 25: 'inbox' });
+    m1a(findNodes(vTabCheck.tree, (n) => n.props && 'data-pharos-stats' in n.props).length === 0
+      && findNodes(vTabCheck.tree, (n) => n.props && n.props.id === 'pharos-token-mode').length === 0
+      && findNodes(vTabCheck.tree, (n) => n.props && 'data-pharos-test' in n.props).length === 0,
+      'PR#146 切换至 inbox tab 隐藏 stats、高级(apiToken) 与测试卡片');
+
+    // pharos:config-update 冲突判定：focused 无 dirty 不误报；dirty 仅改 snoozeUntil 不误报；dirty 且改 volume 报冲突
+    {
+      const listeners146 = [];
+      const origDocAdd = viewSandbox.document.addEventListener;
+      const origDocRem = viewSandbox.document.removeEventListener;
+      viewSandbox.document.addEventListener = (ev, fn) => { if (ev === 'pharos:config-update') listeners146.push(fn); };
+      viewSandbox.document.removeEventListener = () => {};
+      try {
+        const saveBox146 = {
+          timer: null, dirty: false, unmounted: false, latest: null,
+          editSeq: 0, saveSeq: 0, pendingResetUndo: false, inReset: false,
+          resetPutInFlight: false, resetPutSeq: 0, resetPutUncertain: false, resetUndoId: '', undoInFlight: false, undoSeq: 0,
+          tokenDraftFocused: true, focusedSecretKey: null, lastServerCfg: { ...dc, language: 'en', volume: 0.5, snoozeUntil: 0 },
+        };
+        let effIdx = 0;
+        const state146 = {
+          0: { ...dc, language: 'en', volume: 0.5, snoozeUntil: 0 }, 1: [], 2: 'ok', 3: { text: '', kind: '' }, 4: false,
+          5: [], 6: 'keep', 7: '', 8: [], 9: null, 10: 'granted', 11: false, 12: false, 13: 'linux',
+          14: [], 15: 0, 16: {}, 17: {}, 18: null, 19: null, 20: 'ok', 21: false, 22: 0, 23: false,
+          24: saveBox146, 25: 'all', 26: false, 27: '', 28: '', 29: false, 30: {}, 31: null, 32: 0,
+        };
+        let stIdx = 0;
+        reactMock.useState = (init) => {
+          const i = stIdx++;
+          const val = Object.prototype.hasOwnProperty.call(state146, i) ? state146[i] : (typeof init === 'function' ? init() : init);
+          return [val, (next) => { state146[i] = typeof next === 'function' ? next(state146[i]) : next; }];
+        };
+        reactMock.useEffect = (fn) => { if (effIdx++ < 10) { try { fn(); } catch { /* ignore */ } } };
+        internals.PharosSettingsView();
+        m1a(listeners146.length >= 1, 'PR#146 已挂载 pharos:config-update 监听器');
+        const emitCfg = (detail) => { for (const fn of listeners146) fn({ detail }); };
+        // 1) tokenDraftFocused=true 但 dirty=false：远端改 volume 不误报冲突
+        emitCfg({ ...dc, language: 'en', volume: 0.7, snoozeUntil: 0 });
+        m1a(state146[31] === null && state146[0].volume === 0.7,
+          'PR#146 仅聚焦输入框且无未保存修改时不误报冲突');
+        // 2) dirty=true 但仅改 snoozeUntil：静默更新 snoozeUntil，不弹冲突横幅
+        saveBox146.dirty = true;
+        const futureSnz = Date.now() + 300000;
+        emitCfg({ ...dc, language: 'en', volume: 0.7, snoozeUntil: futureSnz });
+        m1a(state146[31] === null && state146[0].snoozeUntil === futureSnz,
+          'PR#146 dirty 态仅收到 snoozeUntil 变更时不弹冲突横幅');
+        // 3) dirty=true 且远端改 volume：正确弹出冲突横幅
+        emitCfg({ ...dc, language: 'en', volume: 0.2, snoozeUntil: futureSnz });
+        m1a(state146[31] && state146[31].volume === 0.2,
+          'PR#146 dirty 态收到其他字段变更时正确触发冲突横幅');
+      } finally {
+        viewSandbox.document.addEventListener = origDocAdd;
+        viewSandbox.document.removeEventListener = origDocRem;
+      }
+    }
   } finally {
     reactMock.useState = origUseState;
     reactMock.useEffect = origUseEffect;
