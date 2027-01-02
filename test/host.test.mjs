@@ -5848,6 +5848,212 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
   } finally { disposer(); }
 }
 
+// ---- v1.0 PR4: #148 双向远程审批内核、DSH waterfall 桥接与签名移动端确认页 ----
+{
+  const routesMod = await import('../lib/host/routes.js');
+  const webhookMod = await import('../lib/host/webhook.js');
+
+  assert(routesMod.pharosRouteAuth({ url: '/pharos/api/remote/action/AbCdEfGh12345678?sig=xyz' }) === 'anonymous',
+    '#148 pharosRouteAuth 仅对 /pharos/api/remote/action/:id 放行 anonymous');
+  assert(routesMod.pharosRouteAuth({ url: '/pharos/api/remote/pending' }) === 'required',
+    '#148 pharosRouteAuth 保持 /pharos/api/remote/pending 为 required');
+
+  // Webhook 链接附加检查（generic 保留 remoteAction、ntfy 设 Click 头、markdown 渠道带链接）
+  const raFrame = {
+    id: 'fr-ra', kind: 'needs-you', sessionId: 'SRA', sessionTitle: 'Demo', note: 'Approve bash', ts: Date.now(),
+    remoteAction: { actionId: 'act1234567890123', kind: 'approval', webUrl: 'https://my.ts.net/pharos/api/remote/action/act1234567890123?sig=abc', expiresAt: Date.now() + 60000 },
+  };
+  const ntfyReq = webhookMod.buildWebhookRequest({ channel: 'ntfy', url: 'https://ntfy.sh/topic' }, raFrame, { language: 'en' });
+  assert(ntfyReq.headers.Click === raFrame.remoteAction.webUrl && ntfyReq.body.includes(raFrame.remoteAction.webUrl),
+    '#148 ntfy 载荷附加 remoteAction.webUrl 与 Click 头');
+  const genReq = webhookMod.buildWebhookRequest({ channel: 'generic', url: 'https://example.com/hook' }, raFrame, { language: 'en' });
+  assert(genReq.body.remoteAction?.webUrl === raFrame.remoteAction.webUrl,
+    '#148 generic JSON 载荷保留 remoteAction 对象');
+  const slackReq = webhookMod.buildWebhookRequest({ channel: 'slack', url: 'https://hooks.slack.com/x' }, raFrame, { language: 'en' });
+  assert(slackReq.body.text.includes(`<${raFrame.remoteAction.webUrl}|Handle remotely>`),
+    '#148 slack 载荷附加远程处理链接');
+
+  // 1) 默认关闭：/remote/action/:id 返回 404，approval/request 透传不变
+  {
+    const { ctx, disposer } = setup({ config: { enabled: true } });
+    try {
+      const r404 = await callApi(ctx, '/pharos/api/remote/action/AbCdEfGh12345678?sig=x').done;
+      assert(r404.state.status === 404, '#148 默认关闭时 /remote/action/:id 返回 404');
+      let nextCalls = 0;
+      const out = await ctx.handlers.get('approval/request')({ toolName: 'bash', callId: 'c0' }, () => { nextCalls++; return 'unavailable'; });
+      assert(nextCalls === 1 && out === 'unavailable', '#148 默认关闭时 approval/request 原样透传');
+    } finally { disposer(); }
+  }
+
+  // 2) 开启远程审批 + 签名移动端确认页
+  {
+    const cancelledCalls = [];
+    const fakeAgent = { id: 'SRA1', session: { id: 'SRA1', header: {} }, cancel: (cause, opts) => cancelledCalls.push({ cause, opts }) };
+    const { ctx, fetchStub, disposer } = setup({
+      config: {
+        enabled: true,
+        language: 'en',
+        watchdog: { enabled: true, stallMs: 0, maxTurnTokens: 100, maxTurnDurationMs: 0, cooldownMs: 60000 },
+        remoteApproval: {
+          enabled: true,
+          actions: ['approval', 'question', 'cancel'],
+          ttlMs: 5000,
+          blockedTools: ['rm_dangerous'],
+          webEnabled: true,
+          remoteBaseUrl: 'https://desk.tailnet.ts.net',
+        },
+        webhooks: [{ id: 'w1', url: 'https://example.com/hook', channel: 'generic', enabled: true, events: ['needs-you', 'watchdog'] }],
+      },
+    });
+    ctx.provide('agents', { get: (id) => (id === 'SRA1' ? fakeAgent : undefined) });
+    fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+    try {
+      const { res: sseRes, done: sseDone } = openStream(ctx);
+      await sseDone;
+
+      // 2a) approval/request 远程允许（无桌面端：next() 返回 unavailable，不中断等待）
+      const appPromise = ctx.handlers.get('approval/request')(
+        { agent: fakeAgent, toolName: 'bash', callId: 'ca1', reason: 'run <script>' },
+        () => Promise.resolve('unavailable'),
+      );
+      await wait(25);
+      const appFrame = sseFrames(sseRes).filter((f) => f.kind === 'needs-you' && f.remoteAction?.kind === 'approval').at(-1);
+      assert(appFrame?.remoteAction?.webUrl?.startsWith('https://desk.tailnet.ts.net/pharos/api/remote/action/'),
+        '#148 approval/request 发出带签名 webUrl 的帧');
+      const u1 = new URL(appFrame.remoteAction.webUrl);
+      const pathAndQuery = `${u1.pathname}${u1.search}`;
+      const sig1 = u1.searchParams.get('sig');
+
+      // 错签名返回 403
+      const badSig = await callApi(ctx, `${u1.pathname}?sig=bad-sig`, { remoteAddress: '100.64.0.9' }).done;
+      assert(badSig.state.status === 403, '#148 非法签名返回 403');
+
+      // 非 loopback 访问 /remote/pending 仍被 403 拦截
+      const pendRemote = await callApi(ctx, '/pharos/api/remote/pending', { remoteAddress: '100.64.0.9' }).done;
+      assert(pendRemote.state.status === 403, '#148 非 loopback 访问 /remote/pending 仍返回 403');
+
+      // 非 loopback GET 确认页：HTML 转义且不修改状态
+      const getHtml = await callApi(ctx, pathAndQuery, { remoteAddress: '100.64.0.9', headers: { accept: 'text/html' } }).done;
+      assert(getHtml.state.status === 200 && getHtml.body.includes('&lt;script&gt;') && !getHtml.body.includes('run <script>'),
+        '#148 GET 确认页返回转义 HTML 且不放行');
+      assert(getHtml.state.headers['x-frame-options'] === 'DENY' && String(getHtml.state.headers['content-security-policy']).includes("default-src 'none'"),
+        '#148 确认页设置 CSP 与 X-Frame-Options 安全响应头');
+
+      // POST 验签放行 → 返回字符串 'allowed-once'
+      const postOk = await callApi(ctx, u1.pathname, {
+        method: 'POST',
+        remoteAddress: '100.64.0.9',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: sig1, decision: 'allowed-once' },
+      }).done;
+      assert(postOk.state.status === 200 && (await appPromise) === 'allowed-once',
+        '#148 POST 验签远程批准使 approval/request 返回裸字符串 allowed-once');
+
+      // 二次 POST 返回 410 Gone
+      const postAgain = await callApi(ctx, u1.pathname, {
+        method: 'POST',
+        remoteAddress: '100.64.0.9',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: sig1, decision: 'allowed-once' },
+      }).done;
+      assert(postAgain.state.status === 410, '#148 重复提交同一 actionId 返回 410 Gone');
+
+      // 2b) blockedTools 禁止远程放行（400），但允许拒绝
+      const blockedPromise = ctx.handlers.get('approval/request')(
+        { agent: fakeAgent, toolName: 'rm_dangerous', callId: 'ca2', reason: 'wipe' },
+        () => Promise.resolve('unavailable'),
+      );
+      await wait(20);
+      const pendB = JSON.parse((await callApi(ctx, '/pharos/api/remote/pending').done).body).pending.find((p) => p.callId === 'ca2');
+      const blockedFrame = sseFrames(sseRes).filter((f) => f.remoteAction?.actionId === pendB.actionId)[0];
+      const uB = new URL(blockedFrame.remoteAction.webUrl);
+      const sigB = uB.searchParams.get('sig');
+      const tryAllow = await callApi(ctx, uB.pathname, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: sigB, decision: 'allowed-once' },
+      }).done;
+      assert(tryAllow.state.status === 400, '#148 blockedTools 拒绝远程 allowed-once (400)');
+      const tryReject = await callApi(ctx, uB.pathname, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: sigB, decision: 'rejected' },
+      }).done;
+      assert(tryReject.state.status === 200 && (await blockedPromise) === 'rejected', '#148 blockedTools 仍允许远程 rejected');
+
+      // 2c) 桌面端先应答 → 远程链接变为 410
+      let resolveDesk;
+      const deskWinPromise = ctx.handlers.get('approval/request')(
+        { agent: fakeAgent, toolName: 'edit', callId: 'ca3', reason: 'desk wins' },
+        () => new Promise((r) => { resolveDesk = r; }),
+      );
+      await wait(20);
+      const pendC = JSON.parse((await callApi(ctx, '/pharos/api/remote/pending').done).body).pending.find((p) => p.callId === 'ca3');
+      const frameC = sseFrames(sseRes).filter((f) => f.remoteAction?.actionId === pendC.actionId)[0];
+      const uC = new URL(frameC.remoteAction.webUrl);
+      resolveDesk('allowed-once');
+      assert((await deskWinPromise) === 'allowed-once', '#148 桌面端先审批正常生效');
+      const lateRemote = await callApi(ctx, uC.pathname, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: uC.searchParams.get('sig'), decision: 'rejected' },
+      }).done;
+      assert(lateRemote.state.status === 410, '#148 桌面端先处理后远程提交返回 410');
+
+      // 2d) user-questions/request: plan-review approve (custom===undefined) + NO_PROVIDER 不提前失败
+      const noProvErr = Object.assign(new Error('no provider'), { code: 'NO_PROVIDER' });
+      const prPromise = ctx.handlers.get('user-questions/request')(
+        {
+          agent: fakeAgent,
+          questions: [{ id: 'plan-review', question: 'Ship?', detail: '# Plan', options: [{ label: 'Approve' }, { label: 'Revise' }], intent: { kind: 'plan-review', approve: 'Approve' } }],
+        },
+        () => Promise.reject(noProvErr),
+      );
+      await wait(20);
+      const pendPR = JSON.parse((await callApi(ctx, '/pharos/api/remote/pending').done).body).pending.find((p) => p.subtype === 'plan-review');
+      const framePR = sseFrames(sseRes).filter((f) => f.remoteAction?.actionId === pendPR.actionId)[0];
+      const uPR = new URL(framePR.remoteAction.webUrl);
+      await callApi(ctx, uPR.pathname, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: uPR.searchParams.get('sig'), decision: 'approve', custom: 'should-be-dropped' },
+      }).done;
+      const prAns = await prPromise;
+      assert(prAns.answers?.[0]?.id === 'plan-review' && prAns.answers[0].selected[0] === 'Approve' && prAns.answers[0].custom === undefined,
+        `#148 plan-review 远程批准严格不含 custom 且 NO_PROVIDER 不提前失败（got=${JSON.stringify(prAns)}）`);
+
+      // 2e) user-questions/request: 远程取消 → 抛 ASK_CANCELLED
+      const qCancelPromise = ctx.handlers.get('user-questions/request')(
+        { agent: fakeAgent, questions: [{ id: 'q1', question: 'Pick?', options: [{ label: 'A' }, { label: 'B' }] }] },
+        () => Promise.reject(noProvErr),
+      ).then(() => null, (e) => e);
+      await wait(20);
+      const pendQ = JSON.parse((await callApi(ctx, '/pharos/api/remote/pending').done).body).pending.find((p) => p.kind === 'question');
+      const frameQ = sseFrames(sseRes).filter((f) => f.remoteAction?.actionId === pendQ.actionId)[0];
+      const uQ = new URL(frameQ.remoteAction.webUrl);
+      await callApi(ctx, uQ.pathname, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: uQ.searchParams.get('sig'), cancelled: true },
+      }).done;
+      const cancelErr = await qCancelPromise;
+      assert(cancelErr?.code === 'ASK_CANCELLED', `#148 远程取消提问抛出 ASK_CANCELLED（got=${cancelErr?.code}）`);
+
+      // 2f) 看门狗触发 cancel 远程动作 → 调用 agent.cancel({ kind: 'user' }, { keepInbox: true }) 并入箱审计
+      fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'SRA1', header: {} } });
+      fireSessionEvent(ctx, { type: 'assistant/message', session: { id: 'SRA1', header: {} }, usage: { totalTokens: 200 } });
+      await wait(25);
+      const wdCancelFrame = sseFrames(sseRes).filter((f) => f.kind === 'watchdog' && f.remoteAction?.kind === 'cancel').at(-1);
+      assert(Boolean(wdCancelFrame?.remoteAction?.webUrl), '#148 看门狗告警附带远程 cancel 链接');
+      const uCan = new URL(wdCancelFrame.remoteAction.webUrl);
+      const canRes = await callApi(ctx, uCan.pathname, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: uCan.searchParams.get('sig'), decision: 'cancel' },
+      }).done;
+      assert(canRes.state.status === 200 && cancelledCalls.length === 1 && cancelledCalls[0].cause?.kind === 'user' && cancelledCalls[0].opts?.keepInbox === true,
+        `#148 远程 cancel 调用 agent.cancel({kind:'user'},{keepInbox:true})（got=${JSON.stringify(cancelledCalls)}）`);
+      const inb = JSON.parse((await callApi(ctx, '/pharos/api/inbox?kind=remote').done).body);
+      assert(inb.items.some((it) => it.sessionId === 'SRA1' && /cancel|中止/i.test(it.note)),
+        '#148 远程操作写入收件箱审计记录');
+    } finally { disposer(); }
+  }
+}
+
 console.log(failed === 0
   ? `\nhost.test: 全部断言通过（${passed} 项）`
   : `\nhost.test: ${failed} 项失败 / ${passed} 项通过`);
