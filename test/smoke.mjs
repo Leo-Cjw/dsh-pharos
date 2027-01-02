@@ -5718,6 +5718,114 @@ if (!m1Ready) {
         viewSandbox.document.removeEventListener = origDocRem;
       }
     }
+
+    // ---- v1.0 PR5: #148 remoteApproval 设置页卡片（折叠/展开、预警、白名单草稿、tab 过滤、英文零中文与 #31 标签）----
+    {
+      // 1) 默认关闭：折叠态
+      const vRaOff = renderView();
+      m1a(findNodes(vRaOff.tree, (n) => n.props && n.props['data-pharos-section'] === 'remote-approval').length === 1,
+        '#148 PR5 设置页渲染 remote-approval 卡片');
+      m1a(findNodes(vRaOff.tree, (n) => n.props && n.props['data-pharos-ra-collapsed'] === '1').length === 1
+        && findNodes(vRaOff.tree, (n) => n.props && 'data-pharos-ra-fields' in n.props).length === 0,
+        '#148 PR5 remoteApproval 默认关闭时折叠配置区');
+
+      // 2) 展开态（English）+ 各类预警 + 零中文 + #31 无漏标控件 + 单 aria-live
+      const baseRaOn = {
+        ...dc.remoteApproval,
+        enabled: true,
+        actions: ['approval', 'question', 'cancel'],
+        ttlMs: 300000,
+        blockedTools: ['rm_*'],
+        webEnabled: true,
+        remoteBaseUrl: '',
+        telegramEnabled: true,
+        telegramWebhookId: '',
+        telegramAllowedUserIds: ['12345'],
+      };
+      const vRaEmpty = renderView({ 0: { ...dc, language: 'en', remoteApproval: baseRaOn }, 1: [] });
+      m1a(findNodes(vRaEmpty.tree, (n) => n.props && 'data-pharos-ra-fields' in n.props).length === 1,
+        '#148 PR5 remoteApproval 开启后展开配置区');
+      m1a(findNodes(vRaEmpty.tree, (n) => n.props && 'data-pharos-ra-action' in n.props).length === 3,
+        '#148 PR5 渲染 approval/question/cancel 3 个动作复选框');
+      m1a(findNodes(vRaEmpty.tree, (n) => n.props && n.props['data-pharos-ms-hint'] === 'remoteApproval.ttlMs').length === 1,
+        '#148 PR5 TTL 字段展示可读时长换算 hint');
+      m1a(findNodes(vRaEmpty.tree, (n) => n.props && n.props['data-pharos-ra-url-warn'] === 'empty').length === 1,
+        '#148 PR5 webEnabled 且基地址为空时显示 empty 提示');
+      m1a(findNodes(vRaEmpty.tree, (n) => n.props && n.props['data-pharos-ra-tg-warn'] === 'empty').length === 1,
+        '#148 PR5 telegramEnabled 且无 Telegram Webhook 时显示引导提示');
+
+      // URL invalid / http / https
+      const vRaBadUrl = renderView({ 0: { ...dc, language: 'en', remoteApproval: { ...baseRaOn, remoteBaseUrl: 'ftp://user:pass@host' } } });
+      m1a(findNodes(vRaBadUrl.tree, (n) => n.props && n.props['data-pharos-ra-url-warn'] === 'invalid').length === 1,
+        '#148 PR5 非法基地址显示 invalid 预警');
+      const vRaHttp = renderView({ 0: { ...dc, language: 'en', remoteApproval: { ...baseRaOn, remoteBaseUrl: 'http://my.ts.net:3080' } } });
+      m1a(findNodes(vRaHttp.tree, (n) => n.props && n.props['data-pharos-ra-url-warn'] === 'http').length === 1,
+        '#148 PR5 明文 HTTP 基地址显示 http 提醒');
+      const vRaHttps = renderView({ 0: { ...dc, language: 'en', remoteApproval: { ...baseRaOn, remoteBaseUrl: 'https://my.ts.net/dsh', telegramWebhookId: 'missing-id' } }, 1: [{ _key: 't1', id: 'tg-1', name: 'TG1', channel: 'telegram', enabled: false, url: 'https://api.telegram.org', secret: '', events: [], chatId: '1' }] });
+      m1a(findNodes(vRaHttps.tree, (n) => n.props && 'data-pharos-ra-url-warn' in n.props).length === 0,
+        '#148 PR5 合法 HTTPS 基地址无预警');
+      m1a(findNodes(vRaHttps.tree, (n) => n.props && n.props['data-pharos-ra-tg-warn'] === 'missing').length === 1,
+        '#148 PR5 绑定不存在的 Telegram Webhook ID 时显示 missing 预警');
+      const vRaDisabled = renderView({ 0: { ...dc, language: 'en', remoteApproval: { ...baseRaOn, remoteBaseUrl: 'https://my.ts.net', telegramWebhookId: 'tg-1' } }, 1: [{ _key: 't1', id: 'tg-1', name: 'TG1', channel: 'telegram', enabled: false, url: 'https://api.telegram.org', secret: '', events: [], chatId: '1' }] });
+      m1a(findNodes(vRaDisabled.tree, (n) => n.props && n.props['data-pharos-ra-tg-warn'] === 'disabled').length === 1,
+        '#148 PR5 绑定的 Telegram Webhook 被禁用时显示 disabled 预警');
+
+      // 英文零中文 + #31 无漏标控件 + 单 aria-live
+      const cjkRa = [];
+      const labelForRa = new Set();
+      const controlsRa = [];
+      let liveRa = 0;
+      const walkRa = (node) => {
+        if (node === null || node === undefined || typeof node === 'boolean') return;
+        if (typeof node === 'string' || typeof node === 'number') {
+          const s = String(node);
+          if (/[\u4e00-\u9fff]/.test(s) && s !== '中文') cjkRa.push(s);
+          return;
+        }
+        if (Array.isArray(node)) { node.forEach(walkRa); return; }
+        if (typeof node === 'object' && node.props) {
+          if (node.type === 'label' && typeof node.props.htmlFor === 'string') labelForRa.add(node.props.htmlFor);
+          if (node.props['aria-live']) liveRa++;
+          for (const attr of ['placeholder', 'aria-label', 'title']) {
+            const v = node.props[attr];
+            if (typeof v === 'string' && /[\u4e00-\u9fff]/.test(v)) cjkRa.push(`${attr}=${v}`);
+          }
+          if (node.type === 'select' || node.type === 'textarea' || (node.type === 'input' && node.props.type !== 'checkbox' && node.props.type !== 'radio')) {
+            controlsRa.push({ type: node.type, id: node.props.id, ariaLabel: node.props['aria-label'] });
+          }
+          walkRa(node.children);
+        }
+      };
+      walkRa(vRaDisabled.tree);
+      const unlabeledRa = controlsRa.filter((c) => !((c.id && labelForRa.has(c.id)) || (typeof c.ariaLabel === 'string' && c.ariaLabel.length > 0)));
+      m1a(cjkRa.length === 0, `#148 PR5 展开态 English 模式零中文残留（hits=${JSON.stringify(cjkRa)}）`);
+      m1a(unlabeledRa.length === 0 && liveRa === 1,
+        `#148 PR5 展开态全部 ${controlsRa.length} 个控件均有标签且仅 1 个 aria-live（unlabeled=${JSON.stringify(unlabeledRa)}, live=${liveRa}）`);
+
+      // 3) 逗号分隔草稿保留末尾逗号并实时解析数组，onBlur 清草稿
+      const blockedInput = findNodes(vRaEmpty.tree, (n) => n.props && n.props['data-pharos-field'] === 'remoteApproval.blockedTools')[0];
+      blockedInput.props.onChange({ target: { value: 'rm_*, bash, ' } });
+      m1a(vRaEmpty.stateMap[36] === 'rm_*, bash, ' && vRaEmpty.stateMap[0].remoteApproval.blockedTools.join(',') === 'rm_*,bash',
+        '#148 PR5 blockedTools 草稿保留末尾逗号且配置数组正确解析');
+      blockedInput.props.onBlur();
+      m1a(vRaEmpty.stateMap[36] === null, '#148 PR5 blockedTools blur 后清空草稿');
+
+      const tgUsersInput = findNodes(vRaEmpty.tree, (n) => n.props && n.props['data-pharos-field'] === 'remoteApproval.telegramAllowedUserIds')[0];
+      tgUsersInput.props.onChange({ target: { value: '111, 222,' } });
+      m1a(vRaEmpty.stateMap[37] === '111, 222,' && vRaEmpty.stateMap[0].remoteApproval.telegramAllowedUserIds.join(',') === '111,222',
+        '#148 PR5 telegramAllowedUserIds 草稿保留末尾逗号且配置数组正确解析');
+      tgUsersInput.props.onBlur();
+      m1a(vRaEmpty.stateMap[37] === null, '#148 PR5 telegramAllowedUserIds blur 后清空草稿');
+
+      // 4) tab 过滤：webhooks 显示，general / inbox 隐藏
+      const vTabWh = renderView({ 25: 'webhooks' });
+      const vTabGen = renderView({ 25: 'general' });
+      const vTabInb = renderView({ 25: 'inbox' });
+      m1a(findNodes(vTabWh.tree, (n) => n.props && n.props['data-pharos-section'] === 'remote-approval').length === 1
+        && findNodes(vTabGen.tree, (n) => n.props && n.props['data-pharos-section'] === 'remote-approval').length === 0
+        && findNodes(vTabInb.tree, (n) => n.props && n.props['data-pharos-section'] === 'remote-approval').length === 0,
+        '#148 PR5 remote-approval 卡片仅在 all / webhooks tab 下展示');
+    }
   } finally {
     reactMock.useState = origUseState;
     reactMock.useEffect = origUseEffect;

@@ -155,7 +155,7 @@ const profileName = 'test';
 const profileDir = path.join(DSH_HOME, 'profiles', profileName);
 fs.mkdirSync(profileDir, { recursive: true });
 
-function setup({ dedupeMs, accountAlertCooldownMs, watchdogIntervalMs, hostNotifier, webhookLookup, profileContext, config, presenceTtlMs, presenceNow } = {}) {
+function setup({ dedupeMs, accountAlertCooldownMs, watchdogIntervalMs, hostNotifier, webhookLookup, profileContext, config, presenceTtlMs, presenceNow, telegramPollTimeoutSec, telegramPollGapMs, telegramRetryBaseMs, telegramFetch } = {}) {
   // 隔离：每个测试独立 store，落盘文件一律重置（避免前段配置——quietHours/apiToken/
   // jobEvents——泄漏到后段）
   try { fs.rmSync(path.join(profileDir, 'pharos.json'), { force: true }); } catch { /* */ }
@@ -176,6 +176,10 @@ function setup({ dedupeMs, accountAlertCooldownMs, watchdogIntervalMs, hostNotif
     ...(hostNotifier !== undefined ? { hostNotifier } : {}),
     ...(presenceTtlMs !== undefined ? { presenceTtlMs } : {}),
     ...(presenceNow !== undefined ? { presenceNow } : {}),
+    ...(telegramPollTimeoutSec !== undefined ? { telegramPollTimeoutSec } : {}),
+    ...(telegramPollGapMs !== undefined ? { telegramPollGapMs } : {}),
+    ...(telegramRetryBaseMs !== undefined ? { telegramRetryBaseMs } : {}),
+    ...(telegramFetch !== undefined ? { telegramFetch } : {}),
     webhookLookup: webhookLookup ?? (async () => [{ address: '93.184.216.34', family: 4 }]),
     webhookFetch: fetchStub,
   });
@@ -6412,6 +6416,321 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
         assert((await pEsc) === 'allowed-once', '#148 远程链接过期后桌面端仍可正常审批');
       } finally { disposer(); }
     }
+  }
+}
+
+// ---- v1.0 PR5: #148 Telegram Bot 内联按钮与出站 getUpdates 长轮询 ----
+{
+  const tgMod = await import('../lib/host/telegram-poller.js');
+  const webhookMod = await import('../lib/host/webhook.js');
+
+  // 1) resolveTelegramBotApi & sanitizeTelegramError
+  const apiSep = tgMod.resolveTelegramBotApi({ id: 'tg1', channel: 'telegram', enabled: true, url: 'https://api.telegram.org/', secret: '123:SECRET_TOK', chatId: ' 42 ' });
+  assert(apiSep?.apiBase === 'https://api.telegram.org/bot123:SECRET_TOK' && apiSep?.chatId === '42' && apiSep?.webhookId === 'tg1',
+    '#148 PR5 resolveTelegramBotApi 支持 url + secret 分离写法');
+  const apiEmb = tgMod.resolveTelegramBotApi({ id: 'tg2', channel: 'telegram', enabled: true, url: 'https://api.telegram.org/bot999:EMB_TOK/sendMessage', chatId: '-1001' });
+  assert(apiEmb?.apiBase === 'https://api.telegram.org/bot999:EMB_TOK' && apiEmb?.chatId === '-1001',
+    '#148 PR5 resolveTelegramBotApi 支持内嵌 /bot<token>/sendMessage 写法');
+  assert(tgMod.resolveTelegramBotApi({ channel: 'telegram', enabled: true, url: 'https://api.telegram.org', chatId: '42' }) === null,
+    '#148 PR5 resolveTelegramBotApi 缺 token 返回 null');
+  assert(tgMod.resolveTelegramBotApi({ channel: 'telegram', enabled: true, url: 'https://api.telegram.org', secret: 'tok', chatId: '' }) === null,
+    '#148 PR5 resolveTelegramBotApi 缺 chatId 返回 null');
+  assert(tgMod.resolveTelegramBotApi({ channel: 'telegram', enabled: false, url: 'https://api.telegram.org', secret: 'tok', chatId: '42' }) === null,
+    '#148 PR5 resolveTelegramBotApi 禁用 webhook 返回 null');
+  assert(tgMod.sanitizeTelegramError('GET https://api.telegram.org/bot123:SUPER_SECRET/getUpdates failed') === 'GET https://api.telegram.org/bot***/getUpdates failed',
+    '#148 PR5 sanitizeTelegramError 脱敏 Bot Token');
+
+  // 2) buildTelegramReplyMarkup 覆盖全部动作形态且 callback_data <= 64 字节
+  const assertCallbackSizes = (markup, label) => {
+    const btns = (markup?.inline_keyboard || []).flat();
+    assert(btns.length > 0, `#148 PR5 ${label} 生成至少一个按钮`);
+    for (const b of btns) {
+      assert(!('url' in b), `#148 PR5 ${label} 不使用 url 按钮以免内网地址触发 Telegram 报错`);
+      assert(typeof b.callback_data === 'string' && Buffer.byteLength(b.callback_data, 'utf8') <= 64,
+        `#148 PR5 ${label} callback_data <= 64B（got=${b.callback_data}）`);
+    }
+  };
+  const sampleId = 'AbCdEfGh12345678';
+  const mkApp = tgMod.buildTelegramReplyMarkup({ actionId: sampleId, kind: 'approval', state: 'pending', allowApprove: true }, 'zh');
+  assertCallbackSizes(mkApp, 'approval');
+  assert(mkApp.inline_keyboard[0].length === 2 && mkApp.inline_keyboard[0][0].callback_data === `ph:${sampleId}:a`, '#148 PR5 approval 含允许与拒绝按钮');
+  const mkBlocked = tgMod.buildTelegramReplyMarkup({ actionId: sampleId, kind: 'approval', state: 'pending', allowApprove: false }, 'zh');
+  assertCallbackSizes(mkBlocked, 'blocked approval');
+  assert(mkBlocked.inline_keyboard[0].length === 1 && mkBlocked.inline_keyboard[0][0].callback_data === `ph:${sampleId}:r`, '#148 PR5 blockedTools 审批隐藏允许按钮');
+  const mkCan = tgMod.buildTelegramReplyMarkup({ actionId: sampleId, kind: 'cancel', state: 'pending' }, 'en');
+  assertCallbackSizes(mkCan, 'cancel');
+  assert(mkCan.inline_keyboard[0][0].callback_data === `ph:${sampleId}:c`, '#148 PR5 cancel 按钮 callback_data 正确');
+  const mkCua = tgMod.buildTelegramReplyMarkup({ actionId: sampleId, kind: 'question', state: 'pending', allowApprove: true, questions: [{ id: 'q1', intent: { kind: 'approval', approve: 'Allow', reject: 'Deny' } }] }, 'en');
+  assertCallbackSizes(mkCua, 'cua approval');
+  assert(mkCua.inline_keyboard[0][0].callback_data === `ph:${sampleId}:qa` && mkCua.inline_keyboard[0][1].callback_data === `ph:${sampleId}:qr`, '#148 PR5 CUA approval 按钮正确');
+  const mkCuaBlocked = tgMod.buildTelegramReplyMarkup({ actionId: sampleId, kind: 'question', state: 'pending', allowApprove: false, questions: [{ id: 'q1', intent: { kind: 'approval', approve: 'Allow', reject: 'Deny' } }] }, 'en');
+  assert(mkCuaBlocked.inline_keyboard[0].length === 1 && mkCuaBlocked.inline_keyboard[0][0].callback_data === `ph:${sampleId}:qr`, '#148 PR5 CUA blockedTools 隐藏允许按钮');
+  const mkPr = tgMod.buildTelegramReplyMarkup({ actionId: sampleId, kind: 'question', state: 'pending', questions: [{ id: 'plan-review', intent: { kind: 'plan-review', approve: 'Approve' } }] }, 'zh');
+  assertCallbackSizes(mkPr, 'plan-review');
+  assert(mkPr.inline_keyboard[0][0].callback_data === `ph:${sampleId}:pa` && mkPr.inline_keyboard[0][1].callback_data === `ph:${sampleId}:pr` && mkPr.inline_keyboard[1][0].callback_data === `ph:${sampleId}:x`, '#148 PR5 plan-review 含批准/修改/取消按钮');
+  const mkOpts = tgMod.buildTelegramReplyMarkup({ actionId: sampleId, kind: 'question', state: 'pending', questions: [{ id: 'q1', options: [{ label: 'Alpha' }, { label: 'Beta' }, { label: 'Gamma' }] }] }, 'en');
+  assertCallbackSizes(mkOpts, 'single-select');
+  assert(mkOpts.inline_keyboard[0].length === 2 && mkOpts.inline_keyboard[1][0].callback_data === `ph:${sampleId}:o:2` && mkOpts.inline_keyboard[2][0].callback_data === `ph:${sampleId}:x`, '#148 PR5 单选 <=6 项正确排版并附带取消按钮');
+  const mkMulti = tgMod.buildTelegramReplyMarkup({ actionId: sampleId, kind: 'question', state: 'pending', questions: [{ id: 'q1', options: [{ label: 'A' }] }, { id: 'q2', options: [{ label: 'B' }] }] }, 'en');
+  assert(mkMulti.inline_keyboard.length === 1 && mkMulti.inline_keyboard[0][0].callback_data === `ph:${sampleId}:x`, '#148 PR5 多题回退仅保留取消按钮');
+
+  // 3) buildWebhookRequest 仅在传入 telegramReplyMarkup 时附加 reply_markup
+  const tgReqWith = webhookMod.buildWebhookRequest({ channel: 'telegram', url: 'https://api.telegram.org', secret: 'tok', chatId: '1' }, { id: 'f1', kind: 'needs-you', sessionTitle: 'S', note: 'hi', ts: Date.now() }, { language: 'en', telegramReplyMarkup: mkApp });
+  assert(tgReqWith.body.reply_markup?.inline_keyboard?.length === 1, '#148 PR5 buildWebhookRequest 透传 reply_markup');
+  const tgReqWithout = webhookMod.buildWebhookRequest({ channel: 'telegram', url: 'https://api.telegram.org', secret: 'tok', chatId: '1' }, { id: 'f1', kind: 'needs-you', sessionTitle: 'S', note: 'hi', ts: Date.now() }, { language: 'en' });
+  assert(!('reply_markup' in tgReqWithout.body), '#148 PR5 未传 telegramReplyMarkup 时不附加 reply_markup');
+
+  // 4) 端到端集成：DM 放行 + 单次 editMessageText + 桌面端先处理清按钮 + blockedTools 防伪造 + plan-review + 单选 + cancel/CANCEL_FAILED + 动态启停
+  {
+    const botCalls = [];
+    const queuedUpdates = [];
+    let nextUpdateId = 1;
+    let nextMsgId = 100;
+    let getUpdatesCount = 0;
+    const cancelledCalls = [];
+    const fakeAgent = { id: 'STG', session: { id: 'STG', header: {} }, cancel: (cause, opts) => cancelledCalls.push({ cause, opts }) };
+    const botImpl = async (url, init) => {
+      const body = init?.body ? JSON.parse(init.body) : {};
+      const method = /\/([^/?]+)$/.exec(String(url))?.[1] || '';
+      botCalls.push({ method, url: String(url), body });
+      if (method === 'sendMessage') {
+        const msgId = nextMsgId++;
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, result: { message_id: msgId, chat: { id: Number(body.chat_id) || body.chat_id } } }) };
+      }
+      if (method === 'getUpdates') {
+        getUpdatesCount++;
+        const batch = queuedUpdates.splice(0, queuedUpdates.length);
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, result: batch }) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, result: true }) };
+    };
+    const { ctx, fetchStub, disposer } = setup({
+      telegramPollTimeoutSec: 0,
+      telegramPollGapMs: 10,
+      telegramRetryBaseMs: 20,
+      telegramFetch: botImpl,
+      config: {
+        enabled: true,
+        language: 'en',
+        watchdog: { enabled: true, stallMs: 0, maxTurnTokens: 50, maxTurnDurationMs: 0, cooldownMs: 0 },
+        remoteApproval: {
+          enabled: true,
+          actions: ['approval', 'question', 'cancel'],
+          ttlMs: 30_000,
+          blockedTools: ['rm_dangerous'],
+          webEnabled: false,
+          telegramEnabled: true,
+          telegramWebhookId: 'tg-main',
+          telegramAllowedUserIds: [],
+        },
+        webhooks: [{
+          id: 'tg-main', name: 'MyTG', channel: 'telegram', enabled: true,
+          url: 'https://api.telegram.org', secret: '111:SECRET', chatId: '777',
+          events: ['needs-you', 'watchdog'],
+        }],
+      },
+    });
+    ctx.provide('agents', { get: (id) => (id === 'STG' ? fakeAgent : undefined) });
+    fetchStub.setImpl(botImpl);
+    const pushCb = (cb) => queuedUpdates.push({ update_id: nextUpdateId++, callback_query: cb });
+    const waitFor = async (fn, ms = 600) => {
+      const end = RealDate.now() + ms;
+      while (RealDate.now() < end) {
+        if (fn()) return true;
+        await wait(10);
+      }
+      return fn();
+    };
+    const awaitP = (p, ms = 1000) => Promise.race([p, wait(ms).then(() => '__TIMEOUT__')]);
+    try {
+      // 4a) 1-on-1 DM approval：chat.id === from.id，空 allowlist 可直接放行，editMessageText 仅 1 次
+      const pApp = ctx.handlers.get('approval/request')({ agent: fakeAgent, toolName: 'bash', callId: 'tg-a1', reason: 'ls' }, () => Promise.resolve('unavailable'));
+      await waitFor(() => botCalls.some((c) => c.method === 'sendMessage'));
+      const send1 = botCalls.find((c) => c.method === 'sendMessage');
+      const allowCbData = send1.body.reply_markup.inline_keyboard[0][0].callback_data;
+      const msg1Id = 100;
+      assert(send1.body.reply_markup?.inline_keyboard?.[0]?.length === 2, '#148 PR5 Telegram sendMessage 附带 inline_keyboard');
+      pushCb({ id: 'cb1', from: { id: 777, username: 'alice' }, data: allowCbData, message: { message_id: msg1Id, chat: { id: 777 }, text: 'Approve bash' } });
+      assert((await awaitP(pApp)) === 'allowed-once', '#148 PR5 私聊本人点击允许使 approval/request 返回 allowed-once');
+      await waitFor(() => botCalls.some((c) => c.method === 'answerCallbackQuery' && c.body.callback_query_id === 'cb1'));
+      await waitFor(() => botCalls.some((c) => c.method === 'editMessageText' && c.body.message_id === msg1Id));
+      const edits1 = botCalls.filter((c) => (c.method === 'editMessageText' || c.method === 'editMessageReplyMarkup') && c.body.message_id === msg1Id);
+      assert(edits1.length === 1 && edits1[0].body.reply_markup.inline_keyboard.length === 0 && edits1[0].body.text.includes('Allowed once'),
+        `#148 PR5 已追踪消息仅编辑 1 次并清空按钮（count=${edits1.length}）`);
+      const inb1 = JSON.parse((await callApi(ctx, '/pharos/api/inbox?kind=remote').done).body);
+      assert(inb1.items.some((it) => it.sessionId === 'STG' && it.note.includes('telegram')), '#148 PR5 Telegram 操作写入收件箱审计');
+
+      // 4b) 未授权 chat.id 拒绝且不结算
+      const pUnauth = ctx.handlers.get('approval/request')({ agent: fakeAgent, toolName: 'edit', callId: 'tg-a2' }, () => Promise.resolve('unavailable'));
+      await waitFor(() => botCalls.filter((c) => c.method === 'sendMessage').length >= 2);
+      const send2 = botCalls.filter((c) => c.method === 'sendMessage')[1];
+      const cbData2 = send2.body.reply_markup.inline_keyboard[0][0].callback_data;
+      pushCb({ id: 'cb-badchat', from: { id: 777 }, data: cbData2, message: { message_id: 101, chat: { id: 888 }, text: 'Approve edit' } });
+      await waitFor(() => botCalls.some((c) => c.body.callback_query_id === 'cb-badchat'));
+      const badChatAns = botCalls.find((c) => c.body.callback_query_id === 'cb-badchat');
+      assert(badChatAns?.body?.show_alert === true && JSON.parse((await callApi(ctx, '/pharos/api/remote/pending').done).body).pending.some((p) => p.callId === 'tg-a2'),
+        '#148 PR5 不匹配 chatId 的回调被 show_alert 拒绝且保持 pending');
+
+      // 4c) 桌面端先应答 → 自动编辑 Telegram 消息清空按钮并标注 Handled on desktop
+      let resolveDesk;
+      const pDesk = ctx.handlers.get('approval/request')({ agent: fakeAgent, toolName: 'write', callId: 'tg-a3' }, () => new Promise((r) => { resolveDesk = r; }));
+      await waitFor(() => botCalls.filter((c) => c.method === 'sendMessage').length >= 3);
+      resolveDesk('allowed-once');
+      assert((await awaitP(pDesk)) === 'allowed-once', '#148 PR5 桌面端先审批生效');
+      await waitFor(() => botCalls.some((c) => c.method === 'editMessageText' && c.body.message_id === 102));
+      const deskEdit = botCalls.find((c) => c.method === 'editMessageText' && c.body.message_id === 102);
+      assert(deskEdit?.body?.text?.includes('Handled on desktop') && deskEdit.body.reply_markup.inline_keyboard.length === 0,
+        '#148 PR5 桌面端处理后同步清空 Telegram 内联按钮');
+
+      // 4d) blockedTools：按钮隐藏 Allow 且伪造 :a 回调被拒（不放行）
+      const pBlk = ctx.handlers.get('approval/request')({ agent: fakeAgent, toolName: 'rm_dangerous', callId: 'tg-blk' }, () => Promise.resolve('unavailable'));
+      await waitFor(() => botCalls.filter((c) => c.method === 'sendMessage').length >= 4);
+      const sendBlk = botCalls.filter((c) => c.method === 'sendMessage')[3];
+      const blkId = sendBlk.body.reply_markup.inline_keyboard[0][0].callback_data.split(':')[1];
+      assert(sendBlk.body.reply_markup.inline_keyboard[0].length === 1, '#148 PR5 blockedTools Telegram 消息隐藏允许按钮');
+      pushCb({ id: 'cb-spoof', from: { id: 777 }, data: `ph:${blkId}:a`, message: { message_id: 103, chat: { id: 777 }, text: 'rm' } });
+      await waitFor(() => botCalls.some((c) => c.body.callback_query_id === 'cb-spoof'));
+      assert(botCalls.find((c) => c.body.callback_query_id === 'cb-spoof')?.body?.show_alert === true,
+        '#148 PR5 伪造被禁工具允许回调被 show_alert 拒绝');
+      pushCb({ id: 'cb-blk-r', from: { id: 777 }, data: `ph:${blkId}:r`, message: { message_id: 103, chat: { id: 777 }, text: 'rm' } });
+      assert((await awaitP(pBlk)) === 'rejected', '#148 PR5 被禁工具在 Telegram 仍可点击拒绝');
+
+      // 4e) plan-review 批准 & 单选提问按钮
+      const noProv = Object.assign(new Error('no provider'), { code: 'NO_PROVIDER' });
+      const pPr = ctx.handlers.get('user-questions/request')(
+        { agent: fakeAgent, questions: [{ id: 'plan-review', question: 'Ship?', detail: 'plan', options: [{ label: 'Approve' }, { label: 'Revise' }], intent: { kind: 'plan-review', approve: 'Approve' } }] },
+        () => Promise.reject(noProv),
+      );
+      await waitFor(() => botCalls.filter((c) => c.method === 'sendMessage').length >= 5);
+      const sendPr = botCalls.filter((c) => c.method === 'sendMessage')[4];
+      pushCb({ id: 'cb-pr', from: { id: 777 }, data: sendPr.body.reply_markup.inline_keyboard[0][0].callback_data, message: { message_id: 104, chat: { id: 777 }, text: 'Ship?' } });
+      const prAns = await awaitP(pPr);
+      assert(prAns !== '__TIMEOUT__' && prAns.answers[0].selected[0] === 'Approve' && prAns.answers[0].custom === undefined, '#148 PR5 Telegram plan-review 批准严格不含 custom');
+
+      const pOpt = ctx.handlers.get('user-questions/request')(
+        { agent: fakeAgent, questions: [{ id: 'qo1', question: 'Env?', options: [{ label: 'Dev' }, { label: 'Prod' }] }] },
+        () => Promise.reject(noProv),
+      );
+      await waitFor(() => botCalls.filter((c) => c.method === 'sendMessage').length >= 6);
+      const sendOpt = botCalls.filter((c) => c.method === 'sendMessage')[5];
+      pushCb({ id: 'cb-opt', from: { id: 777 }, data: sendOpt.body.reply_markup.inline_keyboard[0][1].callback_data, message: { message_id: 105, chat: { id: 777 }, text: 'Env?' } });
+      const optAns = await awaitP(pOpt);
+      assert(optAns !== '__TIMEOUT__' && optAns.answers[0].selected[0] === 'Prod', '#148 PR5 Telegram 单选选项按钮提交正确标签');
+
+      // 4f) 看门狗 cancel 成功 + CANCEL_FAILED 清空按钮且不写伪成功审计
+      fireSessionEvent(ctx, { type: 'turn/start', session: fakeAgent.session });
+      fireSessionEvent(ctx, { type: 'assistant/message', session: fakeAgent.session, usage: { totalTokens: 80 } });
+      await waitFor(() => botCalls.filter((c) => c.method === 'sendMessage').length >= 7);
+      const sendCan = botCalls.filter((c) => c.method === 'sendMessage')[6];
+      pushCb({ id: 'cb-can', from: { id: 777 }, data: sendCan.body.reply_markup.inline_keyboard[0][0].callback_data, message: { message_id: 106, chat: { id: 777 }, text: 'Watchdog' } });
+      await waitFor(() => cancelledCalls.length === 1);
+      assert(cancelledCalls[0].cause?.kind === 'user' && cancelledCalls[0].opts?.keepInbox === true, '#148 PR5 Telegram 中止按钮调用 agent.cancel');
+
+      // 清空剩余 pUnauth 并测试 PUT /config 关闭 telegramEnabled 停止轮询
+      pushCb({ id: 'cb-unauth-cleanup', from: { id: 777 }, data: cbData2, message: { message_id: 101, chat: { id: 777 }, text: 'Approve edit' } });
+      await awaitP(pUnauth);
+      await putConfig(ctx, { remoteApproval: { enabled: true, actions: ['approval', 'question', 'cancel'], ttlMs: 30_000, blockedTools: ['rm_dangerous'], webEnabled: false, telegramEnabled: false, telegramWebhookId: 'tg-main', telegramAllowedUserIds: [] } });
+      await wait(40);
+      const countAfterStop = getUpdatesCount;
+      await wait(60);
+      assert(getUpdatesCount === countAfterStop, `#148 PR5 关闭 telegramEnabled 后停止 getUpdates 轮询（before=${countAfterStop}, after=${getUpdatesCount}）`);
+    } finally { disposer(); }
+  }
+
+  // 5) 群聊 fail-closed（空 allowlist 拒绝）+ 配置白名单后放行 + CANCEL_FAILED 清按钮不写伪审计 + SSRF 拦私网
+  {
+    const botCalls = [];
+    const queuedUpdates = [];
+    let nextUpdateId = 1;
+    let nextMsgId = 200;
+    const fakeAgent = { id: 'SGRP', session: { id: 'SGRP', header: {} } }; // no cancel() → CANCEL_FAILED
+    const grpBotImpl = async (url, init) => {
+      const body = init?.body ? JSON.parse(init.body) : {};
+      const method = /\/([^/?]+)$/.exec(String(url))?.[1] || '';
+      botCalls.push({ method, body });
+      if (method === 'sendMessage') return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, result: { message_id: nextMsgId++, chat: { id: -100123 } } }) };
+      if (method === 'getUpdates') return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, result: queuedUpdates.splice(0, queuedUpdates.length) }) };
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, result: true }) };
+    };
+    const { ctx, fetchStub, disposer } = setup({
+      telegramPollTimeoutSec: 0,
+      telegramPollGapMs: 10,
+      telegramRetryBaseMs: 20,
+      telegramFetch: grpBotImpl,
+      config: {
+        enabled: true,
+        language: 'en',
+        watchdog: { enabled: true, stallMs: 0, maxTurnTokens: 50, maxTurnDurationMs: 0, cooldownMs: 0 },
+        remoteApproval: {
+          enabled: true, actions: ['approval', 'cancel'], ttlMs: 30_000,
+          webEnabled: false, telegramEnabled: true, telegramWebhookId: 'tg-grp', telegramAllowedUserIds: [],
+        },
+        webhooks: [{
+          id: 'tg-grp', channel: 'telegram', enabled: true,
+          url: 'https://api.telegram.org', secret: '222:GRP_TOK', chatId: '-100123',
+          events: ['needs-you', 'watchdog'],
+        }],
+      },
+    });
+    fetchStub.setImpl(grpBotImpl);
+    const waitFor = async (fn, ms = 600) => {
+      const end = RealDate.now() + ms;
+      while (RealDate.now() < end) { if (fn()) return true; await wait(10); }
+      return fn();
+    };
+    const awaitP = (p, ms = 1000) => Promise.race([p, wait(ms).then(() => '__TIMEOUT__')]);
+    try {
+      const pGrp = ctx.handlers.get('approval/request')({ agent: fakeAgent, toolName: 'bash', callId: 'grp-1' }, () => Promise.resolve('unavailable'));
+      await waitFor(() => botCalls.some((c) => c.method === 'sendMessage'));
+      const cbData = botCalls.find((c) => c.method === 'sendMessage').body.reply_markup.inline_keyboard[0][0].callback_data;
+      queuedUpdates.push({ update_id: nextUpdateId++, callback_query: { id: 'grp-deny', from: { id: 999 }, data: cbData, message: { message_id: 200, chat: { id: -100123 }, text: 'Group?' } } });
+      await waitFor(() => botCalls.some((c) => c.body.callback_query_id === 'grp-deny'));
+      assert(botCalls.find((c) => c.body.callback_query_id === 'grp-deny')?.body?.show_alert === true,
+        '#148 PR5 群聊空白名单时 fail-closed 拒绝操作');
+      await putConfig(ctx, { remoteApproval: { enabled: true, actions: ['approval', 'cancel'], ttlMs: 30_000, webEnabled: false, telegramEnabled: true, telegramWebhookId: 'tg-grp', telegramAllowedUserIds: ['999'] } });
+      queuedUpdates.push({ update_id: nextUpdateId++, callback_query: { id: 'grp-allow', from: { id: 999 }, data: cbData, message: { message_id: 200, chat: { id: -100123 }, text: 'Group?' } } });
+      assert((await awaitP(pGrp)) === 'allowed-once', '#148 PR5 配置用户白名单后群聊允许操作生效');
+
+      // CANCEL_FAILED 通过 Telegram：清按钮标注 Failed，不写入伪成功审计
+      const inboxBefore = JSON.parse((await callApi(ctx, '/pharos/api/inbox?kind=remote').done).body).items.length;
+      fireSessionEvent(ctx, { type: 'turn/start', session: fakeAgent.session });
+      fireSessionEvent(ctx, { type: 'assistant/message', session: fakeAgent.session, usage: { totalTokens: 80 } });
+      await waitFor(() => botCalls.filter((c) => c.method === 'sendMessage').length >= 2);
+      const canData = botCalls.filter((c) => c.method === 'sendMessage')[1].body.reply_markup.inline_keyboard[0][0].callback_data;
+      queuedUpdates.push({ update_id: nextUpdateId++, callback_query: { id: 'grp-can-fail', from: { id: 999 }, data: canData, message: { message_id: 201, chat: { id: -100123 }, text: 'Watchdog' } } });
+      await waitFor(() => botCalls.some((c) => c.body.callback_query_id === 'grp-can-fail'));
+      await waitFor(() => botCalls.some((c) => c.method === 'editMessageText' && c.body.message_id === 201));
+      const failEdit = botCalls.find((c) => c.method === 'editMessageText' && c.body.message_id === 201);
+      const inboxAfter = JSON.parse((await callApi(ctx, '/pharos/api/inbox?kind=remote').done).body).items.length;
+      assert(botCalls.find((c) => c.body.callback_query_id === 'grp-can-fail')?.body?.show_alert === true && failEdit?.body?.text?.includes('Failed:') && failEdit.body.reply_markup.inline_keyboard.length === 0,
+        '#148 PR5 Telegram CANCEL_FAILED 弹窗报错并清空按钮标注失败');
+      assert(inboxAfter === inboxBefore, '#148 PR5 Telegram CANCEL_FAILED 不写入伪成功审计');
+    } finally { disposer(); }
+  }
+
+  // 6) SSRF 拦截私网 Telegram URL（allowPrivateWebhookUrls=false）
+  {
+    let fetchCalled = 0;
+    const logs = [];
+    const poller = tgMod.createTelegramPoller({
+      getConfig: () => ({
+        enabled: true,
+        allowPrivateWebhookUrls: false,
+        remoteApproval: { enabled: true, telegramEnabled: true, telegramWebhookId: '' },
+        webhooks: [{ id: 'p1', channel: 'telegram', enabled: true, url: 'http://127.0.0.1:9999', secret: '333:PRIV', chatId: '1' }],
+      }),
+      remoteApproval: { get: () => null, resolveRemote: async () => ({ ok: false }) },
+      fetchImpl: async () => { fetchCalled++; return { ok: true, status: 200, text: async () => '{"ok":true,"result":[]}' }; },
+      log: (m) => logs.push(m),
+      pollTimeoutSec: 0,
+      minLoopGapMs: 50,
+      retryBaseMs: 200,
+    });
+    poller.reconcile();
+    await wait(30);
+    poller.dispose();
+    assert(fetchCalled === 0 && logs.some((l) => l.includes('blocked private') && !l.includes('333:PRIV')),
+      `#148 PR5 getUpdates 受 SSRF 保护拦截私网地址且日志脱敏 token（fetchCalled=${fetchCalled}, logs=${JSON.stringify(logs)}）`);
   }
 }
 
