@@ -85,7 +85,7 @@ function makeRes() {
     get body() { return chunks.join(''); },
   };
 }
-function makeReq({ method = 'GET', url = '/pharos/api/config', headers = {}, remoteAddress = '127.0.0.1', body } = {}) {
+function makeReq({ method = 'GET', url = '/pharos/api/config', headers = {}, remoteAddress = '127.0.0.1', body, rawBody } = {}) {
   const listeners = {};
   const req = {
     method, url,
@@ -96,7 +96,8 @@ function makeReq({ method = 'GET', url = '/pharos/api/config', headers = {}, rem
   };
   // readJsonBody 用 for await —— real IncomingMessage 恒为 async iterable
   req[Symbol.asyncIterator] = async function* () {
-    if (body !== undefined) yield JSON.stringify(body);
+    if (rawBody !== undefined) yield rawBody;
+    else if (body !== undefined) yield JSON.stringify(body);
   };
   return req;
 }
@@ -187,10 +188,10 @@ function getStreamHandle(ctx) {
   return route ? route.handler : null;
 }
 const RealDate = globalThis.Date;
-function callApi(ctx, url, { method = 'GET', headers, remoteAddress, body, waitEnd = true } = {}) {
+function callApi(ctx, url, { method = 'GET', headers, remoteAddress, body, rawBody, waitEnd = true } = {}) {
   const handler = getStreamHandle(ctx);
   const res = makeRes();
-  const req = makeReq({ method, url, headers, remoteAddress, body });
+  const req = makeReq({ method, url, headers, remoteAddress, body, rawBody });
   let rejected = null;
   try {
     handler(req, res);
@@ -5846,6 +5847,572 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
     const f2 = JSON.parse((await callApi(ctx, '/pharos/api/webhooks/failures').done).body);
     assert(f2.failures.length === 0, '#112 清空后 GET /webhooks/failures 返回空数组');
   } finally { disposer(); }
+}
+
+// ---- v1.0 PR4: #148 双向远程审批内核、DSH waterfall 桥接与签名移动端确认页 ----
+{
+  const routesMod = await import('../lib/host/routes.js');
+  const webhookMod = await import('../lib/host/webhook.js');
+
+  assert(routesMod.pharosRouteAuth({ url: '/pharos/api/remote/action/AbCdEfGh12345678?sig=xyz' }) === 'anonymous',
+    '#148 pharosRouteAuth 仅对 /pharos/api/remote/action/:id 放行 anonymous');
+  assert(routesMod.pharosRouteAuth({ url: '/pharos/api/remote/pending' }) === 'required',
+    '#148 pharosRouteAuth 保持 /pharos/api/remote/pending 为 required');
+
+  // Webhook 链接附加检查（generic 保留 remoteAction、ntfy 设 Click 头、markdown 渠道带链接）
+  const raFrame = {
+    id: 'fr-ra', kind: 'needs-you', sessionId: 'SRA', sessionTitle: 'Demo', note: 'Approve bash', ts: Date.now(),
+    remoteAction: { actionId: 'act1234567890123', kind: 'approval', webUrl: 'https://my.ts.net/pharos/api/remote/action/act1234567890123?sig=abc', expiresAt: Date.now() + 60000 },
+  };
+  const ntfyReq = webhookMod.buildWebhookRequest({ channel: 'ntfy', url: 'https://ntfy.sh/topic' }, raFrame, { language: 'en' });
+  assert(ntfyReq.headers.Click === raFrame.remoteAction.webUrl && ntfyReq.body.includes(raFrame.remoteAction.webUrl),
+    '#148 ntfy 载荷附加 remoteAction.webUrl 与 Click 头');
+  const genReq = webhookMod.buildWebhookRequest({ channel: 'generic', url: 'https://example.com/hook' }, raFrame, { language: 'en' });
+  assert(genReq.body.remoteAction?.webUrl === raFrame.remoteAction.webUrl,
+    '#148 generic JSON 载荷保留 remoteAction 对象');
+  const slackReq = webhookMod.buildWebhookRequest({ channel: 'slack', url: 'https://hooks.slack.com/x' }, raFrame, { language: 'en' });
+  assert(slackReq.body.text.includes(`<${raFrame.remoteAction.webUrl}|Handle remotely>`),
+    '#148 slack 载荷附加远程处理链接');
+
+  // 1) 默认关闭：/remote/action/:id 返回 404，approval/request 透传不变
+  {
+    const { ctx, disposer } = setup({ config: { enabled: true } });
+    try {
+      const r404 = await callApi(ctx, '/pharos/api/remote/action/AbCdEfGh12345678?sig=x').done;
+      assert(r404.state.status === 404, '#148 默认关闭时 /remote/action/:id 返回 404');
+      let nextCalls = 0;
+      const out = await ctx.handlers.get('approval/request')({ toolName: 'bash', callId: 'c0' }, () => { nextCalls++; return 'unavailable'; });
+      assert(nextCalls === 1 && out === 'unavailable', '#148 默认关闭时 approval/request 原样透传');
+    } finally { disposer(); }
+  }
+
+  // 2) 开启远程审批 + 签名移动端确认页
+  {
+    const cancelledCalls = [];
+    const fakeAgent = { id: 'SRA1', session: { id: 'SRA1', header: {} }, cancel: (cause, opts) => cancelledCalls.push({ cause, opts }) };
+    const { ctx, fetchStub, disposer } = setup({
+      config: {
+        enabled: true,
+        language: 'en',
+        watchdog: { enabled: true, stallMs: 0, maxTurnTokens: 100, maxTurnDurationMs: 0, cooldownMs: 60000 },
+        remoteApproval: {
+          enabled: true,
+          actions: ['approval', 'question', 'cancel'],
+          ttlMs: 5000,
+          blockedTools: ['rm_dangerous'],
+          webEnabled: true,
+          remoteBaseUrl: 'https://desk.tailnet.ts.net',
+        },
+        webhooks: [{ id: 'w1', url: 'https://example.com/hook', channel: 'generic', enabled: true, events: ['needs-you', 'watchdog'] }],
+      },
+    });
+    ctx.provide('agents', { get: (id) => (id === 'SRA1' ? fakeAgent : undefined) });
+    fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+    try {
+      const { res: sseRes, done: sseDone } = openStream(ctx);
+      await sseDone;
+
+      // 2a) approval/request 远程允许（无桌面端：next() 返回 unavailable，不中断等待）
+      const appPromise = ctx.handlers.get('approval/request')(
+        { agent: fakeAgent, toolName: 'bash', callId: 'ca1', reason: 'run <script>' },
+        () => Promise.resolve('unavailable'),
+      );
+      await wait(25);
+      const appFrame = sseFrames(sseRes).filter((f) => f.kind === 'needs-you' && f.remoteAction?.kind === 'approval').at(-1);
+      assert(appFrame?.remoteAction?.webUrl?.startsWith('https://desk.tailnet.ts.net/pharos/api/remote/action/'),
+        '#148 approval/request 发出带签名 webUrl 的帧');
+      const u1 = new URL(appFrame.remoteAction.webUrl);
+      const pathAndQuery = `${u1.pathname}${u1.search}`;
+      const sig1 = u1.searchParams.get('sig');
+
+      // 错签名返回 403
+      const badSig = await callApi(ctx, `${u1.pathname}?sig=bad-sig`, { remoteAddress: '100.64.0.9' }).done;
+      assert(badSig.state.status === 403, '#148 非法签名返回 403');
+
+      // 非 loopback 访问 /remote/pending 仍被 403 拦截
+      const pendRemote = await callApi(ctx, '/pharos/api/remote/pending', { remoteAddress: '100.64.0.9' }).done;
+      assert(pendRemote.state.status === 403, '#148 非 loopback 访问 /remote/pending 仍返回 403');
+
+      // 非 loopback GET 确认页：HTML 转义且不修改状态
+      const getHtml = await callApi(ctx, pathAndQuery, { remoteAddress: '100.64.0.9', headers: { accept: 'text/html' } }).done;
+      assert(getHtml.state.status === 200 && getHtml.body.includes('&lt;script&gt;') && !getHtml.body.includes('run <script>'),
+        '#148 GET 确认页返回转义 HTML 且不放行');
+      assert(getHtml.state.headers['x-frame-options'] === 'DENY' && String(getHtml.state.headers['content-security-policy']).includes("default-src 'none'"),
+        '#148 确认页设置 CSP 与 X-Frame-Options 安全响应头');
+
+      // POST 验签放行 → 返回字符串 'allowed-once'
+      const postOk = await callApi(ctx, u1.pathname, {
+        method: 'POST',
+        remoteAddress: '100.64.0.9',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: sig1, decision: 'allowed-once' },
+      }).done;
+      assert(postOk.state.status === 200 && (await appPromise) === 'allowed-once',
+        '#148 POST 验签远程批准使 approval/request 返回裸字符串 allowed-once');
+
+      // 二次 POST 返回 410 Gone
+      const postAgain = await callApi(ctx, u1.pathname, {
+        method: 'POST',
+        remoteAddress: '100.64.0.9',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: sig1, decision: 'allowed-once' },
+      }).done;
+      assert(postAgain.state.status === 410, '#148 重复提交同一 actionId 返回 410 Gone');
+
+      // 2b) blockedTools 禁止远程放行（400），但允许拒绝
+      const blockedPromise = ctx.handlers.get('approval/request')(
+        { agent: fakeAgent, toolName: 'rm_dangerous', callId: 'ca2', reason: 'wipe' },
+        () => Promise.resolve('unavailable'),
+      );
+      await wait(20);
+      const pendB = JSON.parse((await callApi(ctx, '/pharos/api/remote/pending').done).body).pending.find((p) => p.callId === 'ca2');
+      const blockedFrame = sseFrames(sseRes).filter((f) => f.remoteAction?.actionId === pendB.actionId)[0];
+      const uB = new URL(blockedFrame.remoteAction.webUrl);
+      const sigB = uB.searchParams.get('sig');
+      const tryAllow = await callApi(ctx, uB.pathname, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: sigB, decision: 'allowed-once' },
+      }).done;
+      assert(tryAllow.state.status === 400, '#148 blockedTools 拒绝远程 allowed-once (400)');
+      const tryReject = await callApi(ctx, uB.pathname, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: sigB, decision: 'rejected' },
+      }).done;
+      assert(tryReject.state.status === 200 && (await blockedPromise) === 'rejected', '#148 blockedTools 仍允许远程 rejected');
+
+      // 2c) 桌面端先应答 → 远程链接变为 410
+      let resolveDesk;
+      const deskWinPromise = ctx.handlers.get('approval/request')(
+        { agent: fakeAgent, toolName: 'edit', callId: 'ca3', reason: 'desk wins' },
+        () => new Promise((r) => { resolveDesk = r; }),
+      );
+      await wait(20);
+      const pendC = JSON.parse((await callApi(ctx, '/pharos/api/remote/pending').done).body).pending.find((p) => p.callId === 'ca3');
+      const frameC = sseFrames(sseRes).filter((f) => f.remoteAction?.actionId === pendC.actionId)[0];
+      const uC = new URL(frameC.remoteAction.webUrl);
+      resolveDesk('allowed-once');
+      assert((await deskWinPromise) === 'allowed-once', '#148 桌面端先审批正常生效');
+      const lateRemote = await callApi(ctx, uC.pathname, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: uC.searchParams.get('sig'), decision: 'rejected' },
+      }).done;
+      assert(lateRemote.state.status === 410, '#148 桌面端先处理后远程提交返回 410');
+
+      // 2d) user-questions/request: plan-review approve (custom===undefined) + NO_PROVIDER 不提前失败
+      const noProvErr = Object.assign(new Error('no provider'), { code: 'NO_PROVIDER' });
+      const prPromise = ctx.handlers.get('user-questions/request')(
+        {
+          agent: fakeAgent,
+          questions: [{ id: 'plan-review', question: 'Ship?', detail: '# Plan', options: [{ label: 'Approve' }, { label: 'Revise' }], intent: { kind: 'plan-review', approve: 'Approve' } }],
+        },
+        () => Promise.reject(noProvErr),
+      );
+      await wait(20);
+      const pendPR = JSON.parse((await callApi(ctx, '/pharos/api/remote/pending').done).body).pending.find((p) => p.subtype === 'plan-review');
+      const framePR = sseFrames(sseRes).filter((f) => f.remoteAction?.actionId === pendPR.actionId)[0];
+      const uPR = new URL(framePR.remoteAction.webUrl);
+      await callApi(ctx, uPR.pathname, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: uPR.searchParams.get('sig'), decision: 'approve', custom: 'should-be-dropped' },
+      }).done;
+      const prAns = await prPromise;
+      assert(prAns.answers?.[0]?.id === 'plan-review' && prAns.answers[0].selected[0] === 'Approve' && prAns.answers[0].custom === undefined,
+        `#148 plan-review 远程批准严格不含 custom 且 NO_PROVIDER 不提前失败（got=${JSON.stringify(prAns)}）`);
+
+      // 2e) user-questions/request: 远程取消 → 抛 ASK_CANCELLED
+      const qCancelPromise = ctx.handlers.get('user-questions/request')(
+        { agent: fakeAgent, questions: [{ id: 'q1', question: 'Pick?', options: [{ label: 'A' }, { label: 'B' }] }] },
+        () => Promise.reject(noProvErr),
+      ).then(() => null, (e) => e);
+      await wait(20);
+      const pendQ = JSON.parse((await callApi(ctx, '/pharos/api/remote/pending').done).body).pending.find((p) => p.kind === 'question');
+      const frameQ = sseFrames(sseRes).filter((f) => f.remoteAction?.actionId === pendQ.actionId)[0];
+      const uQ = new URL(frameQ.remoteAction.webUrl);
+      await callApi(ctx, uQ.pathname, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: uQ.searchParams.get('sig'), cancelled: true },
+      }).done;
+      const cancelErr = await qCancelPromise;
+      assert(cancelErr?.code === 'ASK_CANCELLED', `#148 远程取消提问抛出 ASK_CANCELLED（got=${cancelErr?.code}）`);
+
+      // 2f) 看门狗触发 cancel 远程动作 → 调用 agent.cancel({ kind: 'user' }, { keepInbox: true }) 并入箱审计
+      fireSessionEvent(ctx, { type: 'turn/start', session: { id: 'SRA1', header: {} } });
+      fireSessionEvent(ctx, { type: 'assistant/message', session: { id: 'SRA1', header: {} }, usage: { totalTokens: 200 } });
+      await wait(25);
+      const wdCancelFrame = sseFrames(sseRes).filter((f) => f.kind === 'watchdog' && f.remoteAction?.kind === 'cancel').at(-1);
+      assert(Boolean(wdCancelFrame?.remoteAction?.webUrl), '#148 看门狗告警附带远程 cancel 链接');
+      const uCan = new URL(wdCancelFrame.remoteAction.webUrl);
+      const canRes = await callApi(ctx, uCan.pathname, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: { sig: uCan.searchParams.get('sig'), decision: 'cancel' },
+      }).done;
+      assert(canRes.state.status === 200 && cancelledCalls.length === 1 && cancelledCalls[0].cause?.kind === 'user' && cancelledCalls[0].opts?.keepInbox === true,
+        `#148 远程 cancel 调用 agent.cancel({kind:'user'},{keepInbox:true})（got=${JSON.stringify(cancelledCalls)}）`);
+      const inb = JSON.parse((await callApi(ctx, '/pharos/api/inbox?kind=remote').done).body);
+      assert(inb.items.some((it) => it.sessionId === 'SRA1' && /cancel|中止/i.test(it.note)),
+        '#148 远程操作写入收件箱审计记录');
+    } finally { disposer(); }
+  }
+
+  // 3) PR #149 评审修复回归：无桌面端 turn/end、idle、dispose 不挂死 + 并发审批/提问隔离 + 晚回复/失败状态 + 子路径表单 + 多题 blockedTools + CUA 文案 + 飞书/长消息截断 + 惰性过期 + 升级剔除失效链接
+  {
+    const raMod = await import('../lib/host/remote-approval.js');
+
+    // 3a) Webhook: 飞书纯文本链接 + wecom/telegram/discord 长消息保全尾部签名链接
+    const longNote = 'X'.repeat(5000);
+    const longFrame = {
+      id: 'fr-long', kind: 'needs-you', sessionId: 'SLONG', sessionTitle: 'LongSession', note: longNote, ts: Date.now(),
+      remoteAction: { actionId: 'act1234567890123', kind: 'approval', webUrl: 'https://my.ts.net/dsh/pharos/api/remote/action/act1234567890123?sig=VALID_SIG_123456', expiresAt: Date.now() + 60000 },
+    };
+    const fsReq = webhookMod.buildWebhookRequest({ channel: 'feishu', url: 'https://open.feishu.cn/hook' }, longFrame, { language: 'zh' });
+    assert(fsReq.body.msg_type === 'text' && fsReq.body.content.text.includes(`远程处理: ${longFrame.remoteAction.webUrl}`) && !fsReq.body.content.text.includes(`](${longFrame.remoteAction.webUrl})`),
+      '#148 feishu text 消息使用纯文本远程链接（不拼 Markdown 括号）');
+    const wcReq = webhookMod.buildWebhookRequest({ channel: 'wecom', url: 'https://qyapi.weixin.qq.com/hook' }, longFrame, { language: 'zh' });
+    assert(Buffer.byteLength(wcReq.body.markdown.content, 'utf8') <= 4096 && wcReq.body.markdown.content.endsWith(`](${longFrame.remoteAction.webUrl})`),
+      '#148 wecom 长消息截断后仍完整保留尾部签名链接且 <= 4096B');
+    const tgReq = webhookMod.buildWebhookRequest({ channel: 'telegram', url: 'https://api.telegram.org', secret: 'tok', chatId: '123' }, longFrame, { language: 'en' });
+    assert(tgReq.body.text.includes(longFrame.remoteAction.webUrl) && Array.from(tgReq.body.text.replace(/<\/?b>/g, '')).length <= 4096,
+      '#148 telegram 长消息截断后仍完整保留尾部签名链接');
+    const dcReq = webhookMod.buildWebhookRequest({ channel: 'discord', url: 'https://discord.com/api/webhooks/1/a' }, longFrame, { language: 'en' });
+    assert(Array.from(dcReq.body.content).length <= 2000 && dcReq.body.content.endsWith(`](${longFrame.remoteAction.webUrl})`),
+      '#148 discord 长消息截断后仍完整保留尾部签名链接且 <= 2000 字符');
+
+    // 3b) 惰性过期：自定义 now() 推进后，get() / listPending() 立即收尾为 expired
+    let fakeClock = 1_000_000;
+    let lazyExpired = 0;
+    const lazyMgr = raMod.createRemoteApprovalManager({
+      getConfig: () => ({ enabled: true, ttlMs: 60_000 }),
+      now: () => fakeClock,
+    });
+    const lazyReg = lazyMgr.register({ kind: 'approval', sessionId: 'SL', toolName: 'bash', onExpire: () => { lazyExpired++; } });
+    assert(lazyMgr.listPending().length === 1 && lazyMgr.get(lazyReg.actionId)?.state === 'pending', '#148 惰性过期前状态为 pending');
+    fakeClock += 60_001;
+    assert(lazyMgr.get(lazyReg.actionId)?.state === 'expired' && lazyMgr.listPending().length === 0 && lazyExpired === 1,
+      '#148 get/listPending 在时钟推进后同步执行惰性过期收尾');
+    lazyMgr.dispose();
+
+    // 3c) 无桌面端下 turn/end、agent/status idle、dispose() 均正常收尾 waterfall Promise（不挂死）
+    {
+      const { ctx, disposer } = setup({
+        config: {
+          enabled: true, language: 'zh',
+          remoteApproval: { enabled: true, actions: ['approval', 'question', 'cancel'], ttlMs: 60_000, webEnabled: true, remoteBaseUrl: 'https://my.ts.net/dsh/' },
+        },
+      });
+      const noProv = Object.assign(new Error('no provider'), { code: 'NO_PROVIDER' });
+      const raceTimeout = (p, ms = 120) => Promise.race([p, wait(ms).then(() => '__HUNG__')]);
+      try {
+        const fakeAgent = { id: 'S-LIFE', session: { id: 'S-LIFE', header: {} }, cancel: () => {} };
+        // turn/end 收尾 approval + question
+        fireSessionEvent(ctx, { type: 'turn/start', session: fakeAgent.session });
+        const pAppTurn = ctx.handlers.get('approval/request')({ agent: fakeAgent, toolName: 'bash', callId: 'lt-a1' }, () => Promise.resolve('unavailable'));
+        const pQTurn = ctx.handlers.get('user-questions/request')(
+          { agent: fakeAgent, questions: [{ id: 'q-t1', question: 'Q?', options: [{ label: 'A' }] }] },
+          () => Promise.reject(noProv),
+        ).then(() => 'OK', (e) => e?.code || 'ERR');
+        await wait(15);
+        fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: fakeAgent.session });
+        assert((await raceTimeout(pAppTurn)) === 'cancelled', '#148 无桌面端 approval 在 turn/end 时立即收尾为 cancelled（不挂死）');
+        assert((await raceTimeout(pQTurn)) === 'ASK_ABORTED', '#148 无桌面端 question 在 turn/end 时立即收尾为 ASK_ABORTED（不挂死）');
+
+        // agent/status idle 兜底收尾 approval + question
+        fireSessionEvent(ctx, { type: 'turn/start', session: fakeAgent.session });
+        const pAppIdle = ctx.handlers.get('approval/request')({ agent: fakeAgent, toolName: 'bash', callId: 'lt-a2' }, () => Promise.resolve('unavailable'));
+        const pQIdle = ctx.handlers.get('user-questions/request')(
+          { agent: fakeAgent, questions: [{ id: 'q-t2', question: 'Q2?', options: [{ label: 'A' }] }] },
+          () => Promise.reject(noProv),
+        ).then(() => 'OK', (e) => e?.code || 'ERR');
+        await wait(15);
+        ctx.handlers.get('agent/status')({ status: 'idle', agent: fakeAgent }, () => {});
+        assert((await raceTimeout(pAppIdle)) === 'cancelled', '#148 无桌面端 approval 在 agent/status idle 兜底时收尾为 cancelled');
+        assert((await raceTimeout(pQIdle)) === 'ASK_ABORTED', '#148 无桌面端 question 在 agent/status idle 兜底时收尾为 ASK_ABORTED');
+
+        // dispose() 收尾 approval + question
+        const pAppDisp = ctx.handlers.get('approval/request')({ agent: fakeAgent, toolName: 'bash', callId: 'lt-a3' }, () => Promise.resolve('unavailable'));
+        const pQDisp = ctx.handlers.get('user-questions/request')(
+          { agent: fakeAgent, questions: [{ id: 'q-t3', question: 'Q3?', options: [{ label: 'A' }] }] },
+          () => Promise.reject(noProv),
+        ).then(() => 'OK', (e) => e?.code || 'ERR');
+        await wait(15);
+        disposer();
+        assert((await raceTimeout(pAppDisp)) === 'unavailable', '#148 dispose() 时无桌面端 approval 收尾为 unavailable（不挂死）');
+        assert((await raceTimeout(pQDisp)) === 'NO_PROVIDER', '#148 dispose() 时无桌面端 question 收尾为 NO_PROVIDER（不挂死）');
+      } finally { try { disposer(); } catch { /* already disposed */ } }
+    }
+
+    // 3d) 同会话并发审批/提问隔离 + 子路径表单 action + form-urlencoded POST + CUA 文案 + 多题 blockedTools
+    {
+      const { ctx, disposer } = setup({
+        config: {
+          enabled: true, language: 'zh',
+          remoteApproval: {
+            enabled: true, actions: ['approval', 'question', 'cancel'], ttlMs: 60_000,
+            blockedTools: ['rm_dangerous'], webEnabled: true, remoteBaseUrl: 'https://my.ts.net/dsh/',
+          },
+        },
+      });
+      const noProv = Object.assign(new Error('no provider'), { code: 'NO_PROVIDER' });
+      const fakeAgent = { id: 'S-CONC', session: { id: 'S-CONC', header: {} }, cancel: () => {} };
+      try {
+        const { res: sseRes, done: sseDone } = openStream(ctx);
+        await sseDone;
+
+        // 并发两条 approval/request
+        const p1 = ctx.handlers.get('approval/request')({ agent: fakeAgent, toolName: 'tool1', callId: 'ca-1' }, () => Promise.resolve('unavailable'));
+        const p2 = ctx.handlers.get('approval/request')({ agent: fakeAgent, toolName: 'tool2', callId: 'ca-2' }, () => Promise.resolve('unavailable'));
+        await wait(20);
+        const f1 = sseFrames(sseRes).find((f) => f.remoteAction && f.toolName === 'tool1');
+        const f2 = sseFrames(sseRes).find((f) => f.remoteAction && f.toolName === 'tool2');
+        assert(f1.remoteAction.webUrl.startsWith('https://my.ts.net/dsh/pharos/api/remote/action/'), '#148 remoteBaseUrl 子路径前缀保留');
+
+        // GET 确认页检查相对 <form action="./<id>"> 解析保留 /dsh 且剥离 ?sig=
+        const u1 = new URL(f1.remoteAction.webUrl);
+        const apiPath1 = u1.pathname.replace(/^\/dsh/, '');
+        const html1 = await callApi(ctx, `${apiPath1}${u1.search}`, { remoteAddress: '100.64.0.9', headers: { accept: 'text/html' } }).done;
+        const actionMatch = /<form method="POST" action="([^"]+)"/.exec(html1.body);
+        const resolvedSubmitUrl = actionMatch ? new URL(actionMatch[1], f1.remoteAction.webUrl).href : '';
+        assert(resolvedSubmitUrl === `https://my.ts.net/dsh/pharos/api/remote/action/${encodeURIComponent(f1.remoteAction.actionId)}`,
+          `#148 确认页相对 form action 保留反代子路径前缀并剥离 sig（got=${resolvedSubmitUrl}）`);
+
+        // 用 application/x-www-form-urlencoded 放行第 1 条
+        const formBody1 = new URLSearchParams({ sig: u1.searchParams.get('sig'), decision: 'allowed-once' }).toString();
+        const rForm1 = await callApi(ctx, apiPath1, {
+          method: 'POST', remoteAddress: '100.64.0.9',
+          headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'text/html' },
+          rawBody: formBody1,
+        }).done;
+        assert(rForm1.state.status === 200 && (await p1) === 'allowed-once', '#148 application/x-www-form-urlencoded 表单提交放行生效');
+
+        // 宿主发 approval/decided（先带 callId=ca-1，再不带 callId）均不应误杀同会话并发的 ca-2
+        fireSessionEvent(ctx, { type: 'approval/decided', data: { id: 'a1', callId: 'ca-1', outcome: 'allowed-once' }, session: fakeAgent.session });
+        fireSessionEvent(ctx, { type: 'approval/decided', data: { id: 'a1', outcome: 'allowed-once' }, session: fakeAgent.session });
+        const u2 = new URL(f2.remoteAction.webUrl);
+        const apiPath2 = u2.pathname.replace(/^\/dsh/, '');
+        const r2 = await callApi(ctx, apiPath2, {
+          method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: { sig: u2.searchParams.get('sig'), decision: 'rejected' },
+        }).done;
+        assert(r2.state.status === 200 && (await p2) === 'rejected', '#148 同会话并发审批互不误杀，第 2 条仍可远程处理');
+
+        // 并发两条普通提问：第 1 条 user-questions/answered 不应误杀第 2 条
+        const pq1 = ctx.handlers.get('user-questions/request')(
+          { agent: fakeAgent, wait: { callId: 'wq-1' }, questions: [{ id: 'q1', question: 'First?', options: [{ label: 'A' }] }] },
+          () => Promise.reject(noProv),
+        );
+        const pq2 = ctx.handlers.get('user-questions/request')(
+          { agent: fakeAgent, wait: { callId: 'wq-2' }, questions: [{ id: 'q2', question: 'Second?', options: [{ label: 'B' }] }] },
+          () => Promise.reject(noProv),
+        );
+        await wait(20);
+        const fq1 = sseFrames(sseRes).find((f) => f.remoteAction?.kind === 'question' && f.question === 'First?');
+        const fq2 = sseFrames(sseRes).find((f) => f.remoteAction?.kind === 'question' && f.question === 'Second?');
+        const uq1 = new URL(fq1.remoteAction.webUrl);
+        await callApi(ctx, uq1.pathname.replace(/^\/dsh/, ''), {
+          method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: { sig: uq1.searchParams.get('sig'), answers: [{ id: 'q1', selected: ['A'] }] },
+        }).done;
+        assert((await pq1).answers[0].selected[0] === 'A', '#148 并发提问第 1 条远程回答生效');
+        fireSessionEvent(ctx, { type: 'user-questions/answered', data: { callId: 'wq-1' }, session: fakeAgent.session });
+        fireSessionEvent(ctx, { type: 'user-questions/answered', data: {}, session: fakeAgent.session });
+        const uq2 = new URL(fq2.remoteAction.webUrl);
+        const formQ2 = new URLSearchParams({ sig: uq2.searchParams.get('sig'), 'q:q2': 'B' }).toString();
+        const rq2 = await callApi(ctx, uq2.pathname.replace(/^\/dsh/, ''), {
+          method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'text/html' },
+          rawBody: formQ2,
+        }).done;
+        assert(rq2.state.status === 200 && (await pq2).answers[0].selected[0] === 'B',
+          '#148 并发提问第 2 条未被误杀且表单提交成功');
+
+        // CUA 单题 approval 确认页渲染 intent.display.question.{zh,en}
+        const pCua = ctx.handlers.get('user-questions/request')(
+          {
+            agent: fakeAgent,
+            timeout: { id: 'cua-to-1' },
+            questions: [{
+              id: 'cua-1', question: 'Allow Finder?',
+              intent: { kind: 'approval', approve: 'Allow', reject: 'Deny', subject: { name: 'Finder' }, display: { question: { zh: '允许操作 Finder 应用', en: 'Allow Finder access' } } },
+            }],
+          },
+          () => Promise.reject(noProv),
+        );
+        await wait(20);
+        const fCua = sseFrames(sseRes).find((f) => f.remoteAction?.subtype === 'approval' && f.note.includes('Finder'));
+        const uCua = new URL(fCua.remoteAction.webUrl);
+        const cuaHtml = await callApi(ctx, `${uCua.pathname.replace(/^\/dsh/, '')}${uCua.search}`, { headers: { accept: 'text/html' } }).done;
+        assert(cuaHtml.state.status === 200 && cuaHtml.body.includes('允许操作 Finder 应用'),
+          '#148 CUA approval 确认页展示 intent.display.question.zh 正文');
+        await callApi(ctx, uCua.pathname.replace(/^\/dsh/, ''), {
+          method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: { sig: uCua.searchParams.get('sig'), decision: 'approve' },
+        }).done;
+        assert((await pCua).answers[0].selected[0] === 'Allow', '#148 CUA approval 远程允许返回对应选项原文');
+
+        // 多题 user-questions/request: 第 1 题 safe_tool、第 2 题 rm_dangerous → 不能绕过 blockedTools（含 remember.approve）
+        const pMulti = ctx.handlers.get('user-questions/request')(
+          {
+            agent: fakeAgent,
+            questions: [
+              { id: 'mq1', question: 'Safe?', options: [{ label: 'Allow' }, { label: 'Deny' }], intent: { kind: 'approval', approve: 'Allow', reject: 'Deny', subject: { name: 'safe_tool' } } },
+              { id: 'mq2', question: 'Danger?', options: [{ label: 'Allow' }, { label: 'Always allow' }, { label: 'Deny' }], intent: { kind: 'approval', approve: 'Allow', reject: 'Deny', remember: { approve: 'Always allow', reject: 'Always deny' }, subject: { name: 'rm_dangerous' } } },
+            ],
+          },
+          () => Promise.reject(noProv),
+        );
+        await wait(20);
+        const fMulti = sseFrames(sseRes).find((f) => f.remoteAction?.kind === 'question' && f.question === 'Safe?');
+        const uMulti = new URL(fMulti.remoteAction.webUrl);
+        const pathMulti = uMulti.pathname.replace(/^\/dsh/, '');
+        const sigMulti = uMulti.searchParams.get('sig');
+        const tryBypass1 = await callApi(ctx, pathMulti, {
+          method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: { sig: sigMulti, answers: [{ id: 'mq1', selected: ['Allow'] }, { id: 'mq2', selected: ['Allow'] }] },
+        }).done;
+        assert(tryBypass1.state.status === 400 && JSON.parse(tryBypass1.body).code === 'BLOCKED_TOOL',
+          '#148 多题载荷第 2 题命中 blockedTools 时拒绝 approve (400 BLOCKED_TOOL)');
+        const tryBypass2 = await callApi(ctx, pathMulti, {
+          method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: { sig: sigMulti, answers: [{ id: 'mq1', selected: ['Allow'] }, { id: 'mq2', selected: ['Always allow'] }] },
+        }).done;
+        assert(tryBypass2.state.status === 400 && JSON.parse(tryBypass2.body).code === 'BLOCKED_TOOL',
+          '#148 多题载荷命中 blockedTools 时同样拒绝 remember.approve (Always allow)');
+        const allowDeny = await callApi(ctx, pathMulti, {
+          method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: { sig: sigMulti, answers: [{ id: 'mq1', selected: ['Allow'] }, { id: 'mq2', selected: ['Deny'] }] },
+        }).done;
+        assert(allowDeny.state.status === 200 && (await pMulti).answers[1].selected[0] === 'Deny',
+          '#148 多题载荷对被禁工具选择 Deny 正常通过');
+      } finally { disposer(); }
+    }
+
+    // 3e) ASK_TIMED_OUT 晚回复成功/异步拒绝（无 unhandledRejection、无伪审计、失败态不伪装 resolved_remote）+ CANCEL_FAILED 状态诚实 + turn/end 清理晚回复
+    {
+      let answerMode = 'ok';
+      const lateCalls = [];
+      const { ctx, disposer } = setup({
+        config: {
+          enabled: true, language: 'zh',
+          watchdog: { enabled: true, stallMs: 0, maxTurnTokens: 50, maxTurnDurationMs: 0, cooldownMs: 0 },
+          remoteApproval: { enabled: true, actions: ['approval', 'question', 'cancel'], ttlMs: 60_000, webEnabled: true, remoteBaseUrl: 'https://my.ts.net' },
+        },
+      });
+      ctx.provide('userQuestions', {
+        answer: async (agent, callId, ans) => {
+          lateCalls.push({ sid: agent.id, callId, ans });
+          if (answerMode === 'reject') throw new Error('late-answer-boom');
+          return true;
+        },
+      });
+      const unhandled = [];
+      const onUnhandled = (e) => unhandled.push(e);
+      process.on('unhandledRejection', onUnhandled);
+      const fakeAgent = { id: 'S-LATE', session: { id: 'S-LATE', header: {} } }; // no cancel() → CANCEL_FAILED
+      try {
+        const { res: sseRes, done: sseDone } = openStream(ctx);
+        await sseDone;
+        const timedOutErr = Object.assign(new Error('timed out'), { code: 'ASK_TIMED_OUT' });
+
+        // 晚回复成功
+        const pLateOk = ctx.handlers.get('user-questions/request')(
+          { agent: fakeAgent, wait: { callId: 'w-ok' }, questions: [{ id: 'ql1', question: 'Late ok?', options: [{ label: 'Yes' }] }] },
+          () => Promise.reject(timedOutErr),
+        ).then(() => 'OK', (e) => e?.code);
+        assert((await pLateOk) === 'ASK_TIMED_OUT', '#148 ASK_TIMED_OUT 透传超时错误并保留晚回复条目');
+        const fLateOk = sseFrames(sseRes).find((f) => f.question === 'Late ok?');
+        const uLateOk = new URL(fLateOk.remoteAction.webUrl);
+        const rLateOk = await callApi(ctx, uLateOk.pathname, {
+          method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: { sig: uLateOk.searchParams.get('sig'), answers: [{ id: 'ql1', selected: ['Yes'] }] },
+        }).done;
+        assert(rLateOk.state.status === 200 && lateCalls.length === 1 && lateCalls[0].callId === 'w-ok',
+          '#148 ASK_TIMED_OUT 晚回复经 userQuestions.answer 成功投递');
+
+        // 晚回复异步拒绝 → 400 CALLBACK_ERROR、无 unhandledRejection、不写伪成功审计、归档为 failed 且不渲染表单按钮
+        answerMode = 'reject';
+        const inboxBeforeFail = JSON.parse((await callApi(ctx, '/pharos/api/inbox?kind=remote').done).body).items.length;
+        const pLateFail = ctx.handlers.get('user-questions/request')(
+          { agent: fakeAgent, wait: { callId: 'w-fail' }, questions: [{ id: 'ql2', question: 'Late fail?', options: [{ label: 'Yes' }] }] },
+          () => Promise.reject(timedOutErr),
+        ).then(() => 'OK', (e) => e?.code);
+        assert((await pLateFail) === 'ASK_TIMED_OUT', '#148 晚回复失败用例进入晚回复态');
+        const fLateFail = sseFrames(sseRes).find((f) => f.question === 'Late fail?');
+        const uLateFail = new URL(fLateFail.remoteAction.webUrl);
+        const rLateFail = await callApi(ctx, uLateFail.pathname, {
+          method: 'POST', headers: { 'content-type': 'application/json', accept: 'text/html' },
+          body: { sig: uLateFail.searchParams.get('sig'), answers: [{ id: 'ql2', selected: ['Yes'] }] },
+        }).done;
+        await wait(20);
+        const inboxAfterFail = JSON.parse((await callApi(ctx, '/pharos/api/inbox?kind=remote').done).body).items.length;
+        const getAfterFail = await callApi(ctx, `${uLateFail.pathname}${uLateFail.search}`, { headers: { accept: 'application/json' } }).done;
+        assert(rLateFail.state.status === 400 && !rLateFail.body.includes('<form') && unhandled.length === 0,
+          '#148 晚回复异步拒绝返回 400、不渲染旧提交表单、零 unhandledRejection');
+        assert(inboxAfterFail === inboxBeforeFail, '#148 回调失败时不写入伪成功收件箱审计');
+        assert(getAfterFail.state.status === 410 && JSON.parse(getAfterFail.body).state === 'failed',
+          `#148 回调失败后归档为 failed 而非 resolved_remote（got=${getAfterFail.body}）`);
+
+        // 晚回复条目在 turn/end 时被清理
+        const pLateClean = ctx.handlers.get('user-questions/request')(
+          { agent: fakeAgent, wait: { callId: 'w-clean' }, questions: [{ id: 'ql3', question: 'Late clean?', options: [{ label: 'Yes' }] }] },
+          () => Promise.reject(timedOutErr),
+        ).then(() => 'OK', (e) => e?.code);
+        await pLateClean;
+        assert(JSON.parse((await callApi(ctx, '/pharos/api/remote/pending').done).body).pending.some((p) => p.callId === 'w-clean'),
+          '#148 晚回复条目在 pending 列表中');
+        fireSessionEvent(ctx, { type: 'turn/end', reason: { kind: 'completed' }, session: fakeAgent.session });
+        assert(!JSON.parse((await callApi(ctx, '/pharos/api/remote/pending').done).body).pending.some((p) => p.callId === 'w-clean'),
+          '#148 turn/end 清理未决晚回复 question 条目');
+
+        // CANCEL_FAILED（无活跃 agent）→ 400 无表单按钮、无伪审计、再访 410 state=failed
+        const inboxBeforeCan = JSON.parse((await callApi(ctx, '/pharos/api/inbox?kind=remote').done).body).items.length;
+        fireSessionEvent(ctx, { type: 'turn/start', session: fakeAgent.session });
+        fireSessionEvent(ctx, { type: 'assistant/message', session: fakeAgent.session, usage: { totalTokens: 80 } });
+        await wait(25);
+        const fCanFail = sseFrames(sseRes).filter((f) => f.kind === 'watchdog' && f.remoteAction?.kind === 'cancel').at(-1);
+        const uCanFail = new URL(fCanFail.remoteAction.webUrl);
+        const rCanFail = await callApi(ctx, uCanFail.pathname, {
+          method: 'POST', headers: { 'content-type': 'application/json', accept: 'text/html' },
+          body: { sig: uCanFail.searchParams.get('sig'), decision: 'cancel' },
+        }).done;
+        const inboxAfterCan = JSON.parse((await callApi(ctx, '/pharos/api/inbox?kind=remote').done).body).items.length;
+        const getCanAfter = await callApi(ctx, `${uCanFail.pathname}${uCanFail.search}`, { headers: { accept: 'application/json' } }).done;
+        assert(rCanFail.state.status === 400 && !rCanFail.body.includes('<form') && inboxAfterCan === inboxBeforeCan,
+          '#148 CANCEL_FAILED 返回 400、不渲染旧表单、不写伪成功审计');
+        assert(getCanAfter.state.status === 410 && JSON.parse(getCanAfter.body).state === 'failed',
+          '#148 CANCEL_FAILED 后续查询返回 410 failed（不伪装已在远程处理）');
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+        disposer();
+      }
+    }
+
+    // 3f) #144 分级升级触发时，若 remoteAction 已过期则自动剔除，不发失效链接
+    {
+      const { ctx, fetchStub, disposer } = setup({
+        config: {
+          enabled: true, language: 'zh',
+          escalation: { enabled: true, delayMs: 90, events: ['needs-you'], skipImmediateWebhooks: true, webhookIds: [] },
+          remoteApproval: { enabled: true, actions: ['approval'], ttlMs: 50, webEnabled: true, remoteBaseUrl: 'https://my.ts.net' },
+          webhooks: [{ id: 'w-esc', url: 'https://example.com/esc', channel: 'generic', enabled: true, events: ['needs-you'] }],
+        },
+      });
+      fetchStub.setImpl(async () => fetchStub.okJson({ ok: true }));
+      try {
+        const { done: sseDone } = openStream(ctx);
+        await sseDone;
+        let resolveDesk;
+        const pEsc = ctx.handlers.get('approval/request')(
+          { agent: { id: 'S-ESC-RA', session: { id: 'S-ESC-RA', header: {} } }, toolName: 'bash', callId: 'ce-1' },
+          () => new Promise((r) => { resolveDesk = r; }),
+        );
+        await wait(140);
+        assert(fetchStub.calls.length === 1, '#148+#144 升级 Webhook 按期外发');
+        const escBody = JSON.parse(fetchStub.calls[0].opts.body);
+        assert(escBody.subtype === 'escalated' && escBody.remoteAction === undefined,
+          '#148+#144 升级外发前已剔除过期的 remoteAction 链接');
+        resolveDesk('allowed-once');
+        assert((await pEsc) === 'allowed-once', '#148 远程链接过期后桌面端仍可正常审批');
+      } finally { disposer(); }
+    }
+  }
 }
 
 console.log(failed === 0
