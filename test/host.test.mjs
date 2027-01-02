@@ -6732,6 +6732,162 @@ const makeSender = (overrides = {}) => webhook.createWebhookSender({
     assert(fetchCalled === 0 && logs.some((l) => l.includes('blocked private') && !l.includes('333:PRIV')),
       `#148 PR5 getUpdates 受 SSRF 保护拦截私网地址且日志脱敏 token（fetchCalled=${fetchCalled}, logs=${JSON.stringify(logs)}）`);
   }
+
+  // 7) PR #150 评审修复回归：非法 URL 拒绝、getUpdates limit=10 与超 256KB 自动降级 limit=1 排空、选项首尾空白、subtype 判据对齐、双击不二次覆盖 HTML、reconcile 保留 offset
+  {
+    const raMod = await import('../lib/host/remote-approval.js');
+
+    // 7a) resolveTelegramBotApi 分离模式拒绝非法协议/URL
+    assert(tgMod.resolveTelegramBotApi({ channel: 'telegram', enabled: true, url: 'not-a-url', secret: 'tok', chatId: '1' }) === null,
+      '#148 PR5 resolveTelegramBotApi 拒绝非 URL 字符串');
+    assert(tgMod.resolveTelegramBotApi({ channel: 'telegram', enabled: true, url: 'ftp://api.telegram.org', secret: 'tok', chatId: '1' }) === null,
+      '#148 PR5 resolveTelegramBotApi 拒绝非 http/https 协议');
+
+    // 7b) getUpdates limit=10 并在响应 > 256KB 时自动降级 limit=1 推进 offset；同时覆盖 reconcile 保留 offset
+    const backlog = Array.from({ length: 4 }, (_, i) => ({
+      update_id: 500 + i,
+      callback_query: {
+        id: `big-${i}`,
+        from: { id: 777 },
+        data: 'ph:NonExistentAction1:a',
+        message: { message_id: 900 + i, chat: { id: 777, type: 'private' }, text: '中'.repeat(30_000) }, // ~90KB UTF-8 each; 4 > 256KB
+      },
+    }));
+    const seenLimits = [];
+    const seenOffsets = [];
+    let allowPrivToggle = false;
+    const bigPoller = tgMod.createTelegramPoller({
+      getConfig: () => ({
+        enabled: true,
+        allowPrivateWebhookUrls: allowPrivToggle,
+        remoteApproval: { enabled: true, telegramEnabled: true, telegramWebhookId: '' },
+        webhooks: [{ id: 'b1', channel: 'telegram', enabled: true, url: 'https://api.telegram.org', secret: '555:BIG', chatId: '777' }],
+      }),
+      remoteApproval: { get: () => null, resolveRemote: async () => ({ ok: false, code: 'GONE', state: 'expired' }) },
+      lookupImpl: async () => [{ address: '149.154.167.220', family: 4 }],
+      fetchImpl: async (url, init) => {
+        const body = init?.body ? JSON.parse(init.body) : {};
+        const method = /\/([^/?]+)$/.exec(String(url))?.[1] || '';
+        if (method === 'getUpdates') {
+          seenLimits.push(body.limit);
+          seenOffsets.push(body.offset);
+          const pending = backlog.filter((u) => u.update_id >= (body.offset || 0));
+          const slice = pending.slice(0, body.limit || 100);
+          return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, result: slice }) };
+        }
+        return { ok: true, status: 200, text: async () => '{"ok":true,"result":true}' };
+      },
+      pollTimeoutSec: 0,
+      minLoopGapMs: 10,
+      retryBaseMs: 20,
+    });
+    bigPoller.reconcile();
+    const waitUntil = async (fn, ms = 800) => {
+      const end = RealDate.now() + ms;
+      while (RealDate.now() < end) { if (fn()) return true; await wait(10); }
+      return fn();
+    };
+    await waitUntil(() => seenOffsets.some((o) => o >= 504));
+    assert(seenLimits[0] === 10 && seenLimits.includes(1), `#148 PR5 getUpdates 默认 limit=10 并在超 256KB 时降级 limit=1（limits=${JSON.stringify(seenLimits.slice(0, 8))}）`);
+    assert(seenOffsets.some((o) => o >= 504), `#148 PR5 降级 limit=1 后成功排空积压并推进 offset 至 504（offsets=${JSON.stringify(seenOffsets.slice(0, 8))}）`);
+    // 切换 allowPrivateWebhookUrls 触发重建，offset 不归零
+    const beforeRebuild = seenOffsets.length;
+    allowPrivToggle = true;
+    bigPoller.reconcile();
+    await waitUntil(() => seenOffsets.length > beforeRebuild);
+    assert(seenOffsets[beforeRebuild] >= 504, `#148 PR5 reconcile 重建轮询保留同进程 offset（got=${seenOffsets[beforeRebuild]}）`);
+    bigPoller.dispose();
+
+    // 7c) 首尾空白单选题选项 + 无显式 subtype 的 approval/plan-review + subtype='approval' 缺 approve 回退选项按钮 + 双击不二次覆盖 HTML
+    const mgr = raMod.createRemoteApprovalManager({ getConfig: () => ({ enabled: true, ttlMs: 60_000 }) });
+    const edits = [];
+    const answers = [];
+    const qUpdates = [];
+    let uId = 1;
+    let resolvedSpace = null;
+    let resolvedNoSub = null;
+    let resolvedFallbackOpt = null;
+    let resolvedDbl = null;
+
+    const rSpace = mgr.register({
+      kind: 'question', sessionId: 'S7C',
+      questions: [{ id: 'qs', question: 'Pick?', options: [{ label: ' Option A ' }, { label: 'Option B' }] }],
+      onResolve: (ans) => { resolvedSpace = ans; },
+    });
+    const rNoSub = mgr.register({
+      kind: 'question', sessionId: 'S7C', // 故意不传 subtype
+      questions: [{ id: 'qa-nosub', question: 'Allow?', intent: { kind: 'approval', approve: 'Yes', reject: 'No' } }],
+      onResolve: (ans) => { resolvedNoSub = ans; },
+    });
+    const rFallback = mgr.register({
+      kind: 'question', subtype: 'approval', sessionId: 'S7C', // subtype=approval 但缺 intent.approve → 回退渲染 o:0
+      questions: [{ id: 'qf', question: 'Pick?', options: [{ label: 'Fallback1' }], intent: { kind: 'approval' } }],
+      onResolve: (ans) => { resolvedFallbackOpt = ans; },
+    });
+    const rDbl = mgr.register({
+      kind: 'approval', subtype: 'approval', sessionId: 'S7C', toolName: 'bash',
+      onResolve: (dec) => { resolvedDbl = dec; },
+    });
+
+    const p7c = tgMod.createTelegramPoller({
+      getConfig: () => ({
+        enabled: true,
+        remoteApproval: { enabled: true, telegramEnabled: true, telegramWebhookId: '' },
+        webhooks: [{ id: 'w7', channel: 'telegram', enabled: true, url: 'https://api.telegram.org', secret: '777:TOK', chatId: '777' }],
+      }),
+      remoteApproval: mgr,
+      getLanguage: () => 'zh',
+      lookupImpl: async () => [{ address: '149.154.167.220', family: 4 }],
+      fetchImpl: async (url, init) => {
+        const body = init?.body ? JSON.parse(init.body) : {};
+        const method = /\/([^/?]+)$/.exec(String(url))?.[1] || '';
+        if (method === 'getUpdates') {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, result: qUpdates.splice(0, qUpdates.length) }) };
+        }
+        if (method === 'answerCallbackQuery') answers.push(body);
+        if (method === 'editMessageText' || method === 'editMessageReplyMarkup') edits.push({ method, body });
+        return { ok: true, status: 200, text: async () => '{"ok":true,"result":true}' };
+      },
+      pollTimeoutSec: 0,
+      minLoopGapMs: 10,
+      retryBaseMs: 20,
+    });
+    // 模拟 rDbl 的已追踪 HTML 消息，并在 settle 时转发 onActionSettled
+    p7c.trackMessage(rDbl.actionId, { id: 'w7', channel: 'telegram', enabled: true, url: 'https://api.telegram.org', secret: '777:TOK', chatId: '777' }, { chatId: '777', messageId: 700, text: '<b>Demo</b>\nApprove bash' });
+    const origResolve = mgr.resolveRemote.bind(mgr);
+    mgr.resolveRemote = async (aid, payload, actor) => {
+      const res = await origResolve(aid, payload, actor);
+      if (res.ok && aid === rDbl.actionId) {
+        p7c.onActionSettled(res.entry, { source: 'remote', actor, result: res.result, cancelled: res.cancelled });
+      }
+      return res;
+    };
+
+    const mkSpace = tgMod.buildTelegramReplyMarkup(mgr.get(rSpace.actionId), 'zh');
+    const mkFallback = tgMod.buildTelegramReplyMarkup(mgr.get(rFallback.actionId), 'zh');
+    assert(mkSpace.inline_keyboard[0][0].text === 'Option A' && mkFallback.inline_keyboard[0][0].callback_data === `ph:${rFallback.actionId}:o:0`,
+      '#148 PR5 按钮展示去首尾空白且缺 approve 时回退 o:0 选项按钮');
+
+    qUpdates.push(
+      { update_id: uId++, callback_query: { id: 'c-sp', from: { id: 777 }, data: `ph:${rSpace.actionId}:o:0`, message: { message_id: 701, chat: { id: 777, type: 'private' }, text: 'Pick?' } } },
+      { update_id: uId++, callback_query: { id: 'c-ns', from: { id: 777 }, data: `ph:${rNoSub.actionId}:qa`, message: { message_id: 702, chat: { id: 777, type: 'private' }, text: 'Allow?' } } },
+      { update_id: uId++, callback_query: { id: 'c-fb', from: { id: 777 }, data: `ph:${rFallback.actionId}:o:0`, message: { message_id: 703, chat: { id: 777, type: 'private' }, text: 'Pick?' } } },
+      { update_id: uId++, callback_query: { id: 'c-dbl-1', from: { id: 777 }, data: `ph:${rDbl.actionId}:a`, message: { message_id: 700, chat: { id: 777, type: 'private' }, text: 'Demo\nApprove bash' } } },
+      { update_id: uId++, callback_query: { id: 'c-dbl-2', from: { id: 777 }, data: `ph:${rDbl.actionId}:a`, message: { message_id: 700, chat: { id: 777, type: 'private' }, text: 'Demo\nApprove bash' } } },
+    );
+    p7c.reconcile();
+    await waitUntil(() => answers.some((a) => a.callback_query_id === 'c-dbl-2'));
+    await wait(30);
+    p7c.dispose();
+    mgr.dispose();
+
+    assert(resolvedSpace?.answers?.[0]?.selected?.[0] === ' Option A ', '#148 PR5 含首尾空白选项回传原始标签通过校验');
+    assert(resolvedNoSub?.answers?.[0]?.selected?.[0] === 'Yes', '#148 PR5 未传 subtype 的 approval 提问按钮正常提交');
+    assert(resolvedFallbackOpt?.answers?.[0]?.selected?.[0] === 'Fallback1', '#148 PR5 subtype=approval 缺 approve 回退 o:0 选项按钮正常提交');
+    const dblEdits = edits.filter((e) => e.body.message_id === 700);
+    assert(resolvedDbl === 'allowed-once' && dblEdits.length === 1 && dblEdits[0].body.text.includes('<b>Demo</b>') && dblEdits[0].body.text.includes('允许一次'),
+      `#148 PR5 快速双击同一消息仅编辑 1 次，保留 HTML <b> 标题与具体审计结果（edits=${dblEdits.length}）`);
+  }
 }
 
 console.log(failed === 0

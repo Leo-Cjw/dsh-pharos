@@ -5817,7 +5817,55 @@ if (!m1Ready) {
       tgUsersInput.props.onBlur();
       m1a(vRaEmpty.stateMap[37] === null, '#148 PR5 telegramAllowedUserIds blur 后清空草稿');
 
-      // 4) tab 过滤：webhooks 显示，general / inbox 隐藏
+      // 4) PR #150 评审修复：remoteBaseUrl 草稿防清空/吞斜杠 + ttlMs 最小 5000ms 不显示 Off + 自动绑定全不可用预警
+      const vUrlDraft = renderView({ 0: { ...dc, language: 'en', remoteApproval: { ...baseRaOn, remoteBaseUrl: 'https://saved.ts.net' } } });
+      const urlInput = findNodes(vUrlDraft.tree, (n) => n.props && n.props['data-pharos-field'] === 'remoteApproval.remoteBaseUrl')[0];
+      // 输入非法地址：保留草稿、不覆盖已保存的 cfg.remoteApproval.remoteBaseUrl
+      urlInput.props.onChange({ target: { value: 'my-host.ts.net' } });
+      m1a(vUrlDraft.stateMap[38] === 'my-host.ts.net' && vUrlDraft.stateMap[0].remoteApproval.remoteBaseUrl === 'https://saved.ts.net',
+        '#148 PR5 非法 remoteBaseUrl 保留输入草稿且不覆盖已保存有效地址');
+      // 失焦时若仍为非法草稿，继续保留草稿与 invalid 预警
+      const vUrlInvalidRe = renderView({ 0: vUrlDraft.stateMap[0], 38: vUrlDraft.stateMap[38] });
+      const urlInputInvalid = findNodes(vUrlInvalidRe.tree, (n) => n.props && n.props['data-pharos-field'] === 'remoteApproval.remoteBaseUrl')[0];
+      urlInputInvalid.props.onBlur();
+      m1a(vUrlInvalidRe.stateMap[38] === 'my-host.ts.net'
+        && findNodes(vUrlInvalidRe.tree, (n) => n.props && n.props['data-pharos-ra-url-warn'] === 'invalid').length === 1,
+        '#148 PR5 非法 remoteBaseUrl 失焦后仍保留草稿与 invalid 预警');
+      // 输入末尾带 / 的合法地址：即使服务端回填剥掉 /，草稿仍保留末尾 /；失焦后清空草稿
+      urlInput.props.onChange({ target: { value: 'https://my.ts.net/' } });
+      m1a(vUrlDraft.stateMap[38] === 'https://my.ts.net/' && vUrlDraft.stateMap[0].remoteApproval.remoteBaseUrl === 'https://my.ts.net/',
+        '#148 PR5 合法 remoteBaseUrl 草稿保留末尾 / 不被自动保存吞掉');
+      const vUrlSlashRe = renderView({ 0: { ...dc, language: 'en', remoteApproval: { ...baseRaOn, remoteBaseUrl: 'https://my.ts.net' } }, 38: 'https://my.ts.net/' });
+      const urlInputSlash = findNodes(vUrlSlashRe.tree, (n) => n.props && n.props['data-pharos-field'] === 'remoteApproval.remoteBaseUrl')[0];
+      m1a(urlInputSlash.props.value === 'https://my.ts.net/', '#148 PR5 服务端回填归一值时输入框仍保持草稿末尾 /');
+      urlInputSlash.props.onBlur();
+      m1a(vUrlSlashRe.stateMap[38] === null, '#148 PR5 合法 remoteBaseUrl 失焦后清空草稿');
+
+      // ttlMs 最小下限 5000ms，填 0/清空钳制到 5000 且不误显 (Off)
+      const vTtlZero = renderView({ 0: { ...dc, language: 'en', remoteApproval: { ...baseRaOn, ttlMs: 0 } } });
+      const ttlInput = findNodes(vTtlZero.tree, (n) => n.props && n.props['data-pharos-field'] === 'remoteApproval.ttlMs')[0];
+      const ttlHint = findNodes(vTtlZero.tree, (n) => n.props && n.props['data-pharos-ms-hint'] === 'remoteApproval.ttlMs')[0];
+      const ttlHintText = collectNodeText(ttlHint);
+      m1a(ttlInput.props.min === '5000' && ttlInput.props.value === '5000' && ttlHintText.includes('5s') && !ttlHintText.includes('Off'),
+        `#148 PR5 ttlMs 下限为 5000ms 且不显示 Off（val=${ttlInput.props.value}, hint=${ttlHintText}）`);
+      ttlInput.props.onChange({ target: { value: '' } });
+      m1a(vTtlZero.stateMap[0].remoteApproval.ttlMs === 5000, '#148 PR5 清空 ttlMs 输入框钳制为 5000ms 而非 0/50ms');
+
+      // 自动绑定模式下全部 Telegram Webhook 禁用或缺 token 时展示 unready 预警；启用且齐全时无预警
+      const vTgAutoUnready = renderView({
+        0: { ...dc, language: 'en', remoteApproval: { ...baseRaOn, telegramWebhookId: '' } },
+        1: [{ _key: 't1', id: 'tg-1', name: 'TG1', channel: 'telegram', enabled: false, url: 'https://api.telegram.org', secret: 'tok', events: [], chatId: '1' }],
+      });
+      m1a(findNodes(vTgAutoUnready.tree, (n) => n.props && n.props['data-pharos-ra-tg-warn'] === 'unready').length === 1,
+        '#148 PR5 自动绑定模式下 Telegram Webhook 全禁用时展示 unready 预警');
+      const vTgAutoReady = renderView({
+        0: { ...dc, language: 'en', remoteApproval: { ...baseRaOn, telegramWebhookId: '' } },
+        1: [{ _key: 't1', id: 'tg-1', name: 'TG1', channel: 'telegram', enabled: true, url: 'https://api.telegram.org', secret: '', _hasSecret: true, events: [], chatId: '1' }],
+      });
+      m1a(findNodes(vTgAutoReady.tree, (n) => n.props && 'data-pharos-ra-tg-warn' in n.props).length === 0,
+        '#148 PR5 自动绑定模式存在已启用且含打码密钥的 Telegram Webhook 时无预警');
+
+      // 5) tab 过滤：webhooks 显示，general / inbox 隐藏
       const vTabWh = renderView({ 25: 'webhooks' });
       const vTabGen = renderView({ 25: 'general' });
       const vTabInb = renderView({ 25: 'inbox' });
